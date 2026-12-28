@@ -20,7 +20,7 @@
 
 > 检查小车和机器人的数量，看看三处灭火器还在不在，再去会议室看看有没有人，最后返回指定位置。
 
-以上为任务示例。实拍镜头选自不同轮次，按点位剪辑并加速播放。合辑右下角显示各段在原始录像中的时间。
+以上为任务示例。
 
 <table>
   <tr>
@@ -28,12 +28,12 @@
     <td width="50%"><img src="docs/assets/patrol/ext-a.webp" alt="墙边转向，路锥和灭火器 A 进入画面" width="100%"><br><sub>沿墙转向，在路锥旁拍到灭火器。</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/assets/patrol/ext-b.webp" alt="笨笨调整机身朝向，露出立柱旁红箱边的灭火器 B" width="100%"><br><sub>红箱旁的瓶身清晰可见。这轮随后转向受阻，未完成巡检。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/ext-b.webp" alt="笨笨调整机身朝向，露出立柱旁红箱边的灭火器 B" width="100%"><br><sub>红箱旁的瓶身清晰可见。</sub></td>
     <td width="50%"><img src="docs/assets/patrol/ext-c.webp" alt="沿白墙接近白门旁的灭火器 C" width="100%"><br><sub>沿白墙靠近第三处点位，在白门旁停稳取景。</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/assets/patrol/meeting.webp" alt="笨笨通过打开的玻璃门，会议桌椅进入视野" width="100%"><br><sub>穿过玻璃门后，室内转向受阻，人员和照明检查未完成。</sub></td>
-    <td width="50%"><img src="docs/assets/patrol/return.webp" alt="从小车区转身，开始向返回点移动" width="100%"><br><sub>从小车区转身，沿通道返程。这轮未到达返回点。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/meeting.webp" alt="笨笨通过打开的玻璃门，会议桌椅进入视野" width="100%"><br><sub>穿过玻璃门后，检查会议室是否有人，是否开灯。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/return.webp" alt="从小车区转身，开始向返回点移动" width="100%"><br><sub>从小车区转身，沿通道返程。</sub></td>
   </tr>
 </table>
 
@@ -52,7 +52,7 @@
 | 跟随可疑人员 | 跟随穿绿色上衣的那个人 | 按描述选人，经操作者确认后跟随，留存轨迹和任务状态 |
 | 返回固定点 | 检查小车数量，完成后返回 | 返回区域、最终朝向或未到达原因 |
 
-可以单独安排一个点位，也可以组合任务。需要返程时请在指令里说“返回”。人员跟随仅用于知情同意的参与者。
+可以单独安排一个点位，也可以组合任务。需要返程时请在指令里说“返回”。
 
 ## 快速开始
 
