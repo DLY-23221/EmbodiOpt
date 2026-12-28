@@ -4,7 +4,7 @@
 <p align="center">用一句中文安排实验室巡检、找物拍照和人员跟随。</p>
 
 <p align="center">
-  <a href="https://github.com/DLY-23221/as2-agent/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>下载 43 秒实机合辑</strong></a>　·　
+  <a href="https://github.com/DLY-23221/as2-agent/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>实机合辑</strong></a>　·　
   <a href="#系统架构">系统架构</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="docs/agent.md">Agent</a>　·　
@@ -38,7 +38,7 @@
   </tr>
 </table>
 
-[查看人员跟随实拍](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示)　·　[查看巡检日报示例](examples/README.md#日报示例)　·　[排查绕行和返程受阻](docs/recovery.md)
+[查看人员跟随实拍](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示)　·　[查看巡检日报示例](examples/README.md#日报示例)　
 
 ## 能交给笨笨的任务
 
