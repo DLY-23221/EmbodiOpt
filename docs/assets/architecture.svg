@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 928" width="1120" height="928" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">AS2 Agent 从中文指令到执行反馈</title>
+  <desc id="desc">本地 Qwen 提议工具，Agent 核对参数与权限。原地观察直接返回结果。主动找物、人员跟随和站点导航共用局部规划、轨迹复核与 AS2 运控。传感器反馈用于下一帧，巡检途中反复受阻时可由 Qwen 从已检查的绕行候选中选择。会话记录供后续追问参考。</desc>
+  <defs>
+    <style>
+      text{font-family:"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;fill:#f2f9fa}
+      .title{font-size:26px;font-weight:700}
+      .name{font-size:24px;font-weight:700}
+      .sub{font-size:19px;fill:#c3d7dd}
+      .key{font-size:18px;fill:#c3d7dd}
+      .block{fill:#142d38;stroke:#365361;stroke-width:1.5}
+      .main{fill:#123936;stroke:#49caa4;stroke-width:2}
+      .flow,.feedback,.option{fill:none;stroke-linejoin:round;stroke-width:2.6;marker-end:url(#green)}
+      .flow{stroke:#66f3c2}
+      .feedback{stroke:#87c5ff;stroke-dasharray:7 5;marker-end:url(#blue)}
+      .option{stroke:#ffc67a;marker-end:url(#amber)}
+      .icon{fill:none;stroke:#66f3c2;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
+    </style>
+    <marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#66f3c2"/></marker>
+    <marker id="blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#87c5ff"/></marker>
+    <marker id="amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#ffc67a"/></marker>
+  </defs>
+  <rect width="1120" height="928" rx="22" fill="#0c1d26"/>
+  <path d="M44 56 51 33H59L52 56ZM56 56 63 33H71L64 56ZM68 56 75 33H83L76 56Z" fill="#66f3c2"/>
+  <text x="100" y="54" class="title">AS2 Agent　/　从指令到执行</text>
+  <g class="key">
+    <path class="flow" d="M550 46h39"/><text x="601" y="53">任务执行</text>
+    <path class="feedback" d="M715 46h39"/><text x="766" y="53">观测与反馈</text>
+    <path class="option" d="M904 46h39"/><text x="955" y="53">可选绕行建议</text>
+  </g>
+
+  <!-- Tool selection, session permissions and follow-up context. -->
+  <g text-anchor="middle">
+    <rect class="block" x="48" y="90" width="240" height="96" rx="14"/>
+    <text x="168" y="130" class="name">中文指令</text>
+    <text x="168" y="162" class="sub">任务、对象与限制</text>
+    <rect class="main" x="350" y="90" width="420" height="96" rx="14"/>
+    <text x="560" y="130" class="name">Agent 任务调度</text>
+    <text x="560" y="162" class="sub">核对工具参数、运动与拍照权限</text>
+    <rect class="block" x="832" y="90" width="240" height="96" rx="14"/>
+    <text x="952" y="130" class="name">本地 Qwen3.5-4B</text>
+    <text x="952" y="162" class="sub">理解意图，提议工具</text>
+  </g>
+  <path class="flow" d="M288 138H347"/>
+  <path class="flow" d="M770 125H829"/>
+  <path class="flow" d="M832 151H773"/>
+  <path class="feedback" d="M48 839H32Q20 839 20 827V216Q20 204 32 204H400Q410 204 410 194V189"/>
+  <path class="flow" d="M560 186V222H168V250"/>
+  <path class="flow" d="M430 222V250"/>
+  <path class="flow" d="M560 222H952V250"/>
+  <path class="flow" d="M690 222V250"/>
+
+  <!-- The observation branch has no path to the motion controller. -->
+  <g>
+    <rect class="block" x="48" y="253" width="240" height="106" rx="14"/>
+    <g class="icon" transform="translate(70 279)"><path d="M0 5H7L10 0H19L22 5H29V24H0Z"/><circle cx="14.5" cy="14" r="6"/></g>
+    <text class="name" x="115" y="300">原地观察</text>
+    <text class="sub" x="70" y="334">看画面、找物或拍照</text>
+    <rect class="block" x="310" y="253" width="240" height="106" rx="14"/>
+    <g class="icon" transform="translate(334 278)"><circle cx="11" cy="11" r="11"/><path d="M19 19 28 28M7 11H15M11 7V15"/></g>
+    <text class="name" x="379" y="300">主动找物</text>
+    <text class="sub" x="332" y="334">环视、居中与接近</text>
+    <rect class="block" x="570" y="253" width="240" height="106" rx="14"/>
+    <g class="icon" transform="translate(593 277)"><circle cx="14" cy="7" r="6"/><path d="M3 27V24C3 13 25 13 25 24V27"/></g>
+    <text class="name" x="637" y="300">人员跟随</text>
+    <text class="sub" x="592" y="334">确认目标、跟踪与找回</text>
+    <rect class="block" x="832" y="253" width="240" height="106" rx="14"/>
+    <g class="icon" transform="translate(854 277)"><path d="M14 28Q3 18 3 11A11 11 0 0 1 25 11Q25 18 14 28Z"/><circle cx="14" cy="11" r="4"/></g>
+    <text class="name" x="897" y="300">巡检与返程</text>
+    <text class="sub" x="854" y="334">选择观察点或返回区</text>
+  </g>
+  <path class="flow" d="M79 359V784"/>
+  <path d="M430 359V388H690V359" fill="none" stroke="#66f3c2" stroke-width="2.6" stroke-linejoin="round"/>
+  <path class="flow" d="M560 388V415"/>
+  <path class="flow" d="M952 359V415"/>
+
+  <!-- All motion goes through the same review. Advisory input terminates at the planner. -->
+  <g text-anchor="middle">
+    <rect class="block" x="120" y="418" width="244" height="128" rx="14"/>
+    <text class="name" x="242" y="458">实时感知</text>
+    <text class="sub" x="242" y="493">相机、雷达、里程计</text>
+    <text class="sub" x="242" y="522">目标、地面与障碍物</text>
+    <rect class="main" x="421" y="418" width="278" height="128" rx="14"/>
+    <text class="name" x="560" y="458">局部规划与避障</text>
+    <text class="sub" x="560" y="493">比较直行、转弯和绕行</text>
+    <text class="sub" x="560" y="522">受阻时尝试侧移或后退</text>
+    <rect class="block" x="782" y="418" width="290" height="128" rx="14"/>
+    <text class="name" x="927" y="458">语义地图与站点导航</text>
+    <text class="sub" x="927" y="493">起点定位、途中校正</text>
+    <text class="sub" x="927" y="522">全局路线提供参考</text>
+    <rect class="block" x="120" y="601" width="244" height="128" rx="14"/>
+    <text class="name" x="242" y="641">AS2 运控</text>
+    <text class="sub" x="242" y="676">独立 SDK 进程</text>
+    <text class="sub" x="242" y="705">执行运动或停车</text>
+    <rect class="main" x="421" y="601" width="278" height="128" rx="14"/>
+    <text class="name" x="560" y="641">轨迹与指令复核</text>
+    <text class="sub" x="560" y="676">全机身扫掠、地面支持</text>
+    <text class="sub" x="560" y="705">制动与数据时效</text>
+    <rect x="782" y="601" width="290" height="128" rx="14" stroke="#dba45e" stroke-width="1.8" fill="#312c28"/>
+    <text class="name" x="927" y="641" style="fill:#ffcf90">巡检与返程绕行</text>
+    <text class="sub" x="927" y="676">Qwen 参考图像与尝试记录</text>
+    <text class="sub" x="927" y="705">在已复核的候选中选路</text>
+  </g>
+  <path class="flow" d="M782 454H702"/>
+  <path class="flow" d="M560 546V598"/>
+  <path class="flow" d="M421 665H367"/>
+  <path class="feedback" d="M242 601V549"/>
+  <path class="feedback" d="M364 481H418"/>
+  <path class="option" d="M699 490H760V642H779"/>
+  <path class="option" d="M782 687H730V520H702"/>
+  <path class="feedback" d="M242 729V784"/>
+
+  <!-- Session summaries and inspection evidence have separate lifetimes. -->
+  <rect class="block" x="48" y="787" width="1024" height="106" rx="14"/>
+  <path d="M385 808V872M727 808V872" stroke="#365361" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text class="name" x="216" y="831">执行结果</text>
+    <text class="sub" x="216" y="866">观测、任务状态与中断原因</text>
+    <text class="name" x="556" y="831">会话记忆</text>
+    <text class="sub" x="556" y="866">最近三轮问答供追问参考</text>
+    <text class="name" x="900" y="831">巡检记录</text>
+    <text class="sub" x="900" y="866">到站照片、HTML 与每日 CSV</text>
+  </g>
+</svg>

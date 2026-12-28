@@ -5,6 +5,7 @@
 
 <p align="center">
   <a href="https://github.com/DLY-23221/as2-agent/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>下载 43 秒实机合辑</strong></a>　·　
+  <a href="#系统架构">系统架构</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="docs/agent.md">Agent</a>　·　
   <a href="docs/inspection.md">巡检</a>　·　
@@ -118,24 +119,19 @@ bash follow.sh --agent '运行规划仿真'
 
 </details>
 
-## 系统结构
+<a name="系统结构"></a>
 
-```mermaid
-flowchart LR
-    U[中文指令] --> A[本地 Qwen 与 Agent]
-    A --> T[工具参数与任务权限]
-    T --> I[实验室巡检]
-    T --> F[描述跟随]
-    T --> O[找物与观察]
-    I --> S[语义地图和观察点]
-    S --> N[定位与路径规划]
-    F --> N
-    O --> N
-    L[相机 · 雷达 · 里程计] --> N
-    N --> G[轨迹复核与运动控制]
-    G --> R[AS2 SDK]
-    I --> J[巡检台账和证据]
-```
+## 系统架构
+
+![AS2 Agent 系统架构。原地观察直接返回结果，主动找物、人员跟随和站点导航共用局部规划、轨迹复核与运控。执行反馈用于后续决策。](docs/assets/architecture.svg)
+
+**目标从哪里来？** 跟随时，目标随人员移动。主动找物时，目标由搜索和视觉观测确定。巡检与返程使用语义地图里的固定站点，全局路线提供参考，局部规划器根据实时雷达调整走法。
+
+**遇到障碍时谁做决定？** 本地规划器先尝试绕行、侧移或后退。巡检与返程在普通路段反复受阻时，Qwen 可结合全局图、局部雷达图、第一视角和近期尝试记录，从已检查的候选中选路，也可以建议等待。执行前，控制器会用当前帧再次复核。穿门、倒车和到站转向由本地控制器处理。
+
+[放大架构图](docs/assets/architecture.svg)　·　[一次巡检的执行流程](docs/architecture.md)　·　[受阻恢复示例](docs/recovery.md)
+
+### 代码目录
 
 | 目录 | 入口和职责 |
 | --- | --- |
