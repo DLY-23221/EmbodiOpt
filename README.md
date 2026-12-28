@@ -1,34 +1,62 @@
+<p align="center"><strong>UNITREE AS2　 / 　LAB ROBOTICS</strong></p>
 <h1 align="center">AS2 Agent · 笨笨</h1>
 
-<p align="center"><strong>用中文给宇树 AS2 安排实验室巡检、找物和人体跟随任务</strong></p>
-<p align="center">Qwen3.5-4B　·　YOLO11s-seg　·　LiDAR　·　GLIM　·　Python 3.10</p>
+<p align="center">用一句中文安排实验室巡检、找物拍照和人员跟随。</p>
+
 <p align="center">
-  <a href="#快速开始">快速开始</a> ·
-  <a href="examples/README.md">离线示例</a> ·
-  <a href="docs/agent.md">Agent</a> ·
-  <a href="docs/inspection.md">巡检</a> ·
-  <a href="docs/following.md">跟随</a> ·
-  <a href="docs/mapping99.md">建图</a> ·
-  <a href="docs/architecture.md">代码结构</a>
+  <a href="https://github.com/DLY-23221/as2-agent/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>下载 43 秒实机合辑</strong></a>　·　
+  <a href="#快速开始">快速开始</a>　·　
+  <a href="docs/agent.md">Agent</a>　·　
+  <a href="docs/inspection.md">巡检</a>　·　
+  <a href="docs/following.md">跟随</a>　·　
+  <a href="docs/mapping99.md">建图</a>
 </p>
 
-![跟随规划器在直角转弯、绕过窄缝、后退重规划三个合成场景的轨迹](docs/assets/trajectories.svg)
+![机器人区实拍，笨笨从展台侧面靠近，直到两台站立和一台坐着的机器人同时入镜。左侧曲线同步显示到观察点的估计距离。](docs/assets/patrol/robot.webp)
 
-<p align="center"><sub>离线仿真 · 绿色为机身中心轨迹，黄色为目标。箭头表示停止时的朝向。图中不含实验室实测地图。</sub></p>
+<p align="center"><sub>第一视角 · 机器人区　｜　左侧曲线来自同一段导航日志，显示笨笨到预设观察点的估计距离。</sub></p>
 
-笨笨是一个运行在 Linux 控制电脑上的机器人 Agent。它用本地模型理解任务，把执行交给已有的运动、感知和报告模块。你可以用自然语言安排工作，也可以单独运行跟随、检查某个点位，或回放规划结果。
+## 实机巡检
 
-| 给笨笨的任务 | 执行过程 | 结果 |
+> 检查小车和机器人的数量，看看三处灭火器还在不在，再去会议室看看有没有人，最后返回指定位置。
+
+以上为任务示例。实拍镜头选自不同轮次，按点位剪辑并加速播放。合辑右下角显示各段在原始录像中的时间。
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/patrol/cart.webp" alt="笨笨经过坡道，转向并排停放的两辆小车" width="100%"><br><sub>绕过坡道后调整朝向，两辆小车同时入镜。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/ext-a.webp" alt="墙边转向，路锥和灭火器 A 进入画面" width="100%"><br><sub>沿墙转向，在路锥旁拍到灭火器。</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/assets/patrol/ext-b.webp" alt="笨笨调整机身朝向，露出立柱旁红箱边的灭火器 B" width="100%"><br><sub>红箱旁的瓶身清晰可见。这轮随后转向受阻，未完成巡检。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/ext-c.webp" alt="沿白墙接近白门旁的灭火器 C" width="100%"><br><sub>沿白墙靠近第三处点位，在白门旁停稳取景。</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/assets/patrol/meeting.webp" alt="笨笨通过打开的玻璃门，会议桌椅进入视野" width="100%"><br><sub>穿过玻璃门后，室内转向受阻，人员和照明检查未完成。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/return.webp" alt="从小车区转身，开始向返回点移动" width="100%"><br><sub>从小车区转身，沿通道返程。这轮未到达返回点。</sub></td>
+  </tr>
+</table>
+
+[查看人员跟随实拍](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示)　·　[查看巡检日报示例](examples/README.md#日报示例)　·　[排查绕行和返程受阻](docs/recovery.md)
+
+## 能交给笨笨的任务
+
+笨笨运行在 Linux 控制电脑上。本地 Qwen3.5-4B 解析指令并选择工具，YOLO11s-seg 与 ReID 负责目标检测和跟踪。巡检和返程共用语义地图与站点导航，运动控制器结合实时雷达、里程计和全机身轨迹检查决定下一步动作。
+
+| 任务 | 一句话示例 | 可查看的结果 |
 | --- | --- | --- |
-| 检查小车和机器人数量 | 在语义地图上定位，到各自观察点停稳取景 | 可见数量、登记差异、到站照片 |
-| 检查三个位置的灭火器 | 分别前往 A、B、C 三处 | 每处检查结果和待复核项 |
-| 看看会议室有没有人，灯开没开 | 检查入口，通行复核通过后进入室内，朝两个方向取景 | 门口状态、人员观测、照明估计 |
-| 找物并拍照检查 | 搜索、复核目标和参照物，调整朝向 | 目标位置和居中照片 |
-| 跟随可疑人员 | 按描述选人，操作者确认，持续跟踪与避障 | 轨迹、状态和任务记录 |
+| 设备清点 | 检查小车和机器人数量 | 到站照片、可见数量、与登记数量的差异 |
+| 灭火器巡检 | 看看三处灭火器还在不在原位 | A、B、C 各点的观测和待复核项 |
+| 会议室检查 | 去会议室看看有没有人，灯开着吗 | 入口通行情况、可见范围内的人员、基于亮度的照明估计 |
+| 找物并拍照检查 | 找到柱子前的绿植，走到它面前拍照 | 搜索记录、目标位置和居中照片 |
+| 跟随可疑人员 | 跟随穿绿色上衣的那个人 | 按描述选人，经操作者确认后跟随，留存轨迹和任务状态 |
+| 返回固定点 | 检查小车数量，完成后返回 | 返回区域、最终朝向或未到达原因 |
+
+可以单独安排一个点位，也可以组合任务。需要返程时请在指令里说“返回”。人员跟随仅用于知情同意的参与者。
 
 ## 快速开始
 
-### 1 · 先跑一个零依赖示例
+### 1 · 先运行离线示例
 
 在项目根目录执行以下命令。它们不连接设备，也不下载模型。
 
@@ -38,7 +66,7 @@ python3.10 examples/agent_tools.py
 python3.10 examples/inspection_report.py
 ```
 
-第二个 Python 示例会用合成数据生成可打开的巡检报告。示例中的机器人区登记 3 台、观察到 2 台，可以直接查看数量异常如何记录。示例存放在 `reports/examples/`，与正式巡检台账分开。
+巡检示例用合成数据生成 HTML、JSON 和 CSV。打开终端输出的报告地址，就能看到“登记 3 台、实见 2 台”怎样写入台账。示例保存在 `reports/examples/`。
 
 ### 2 · 安装运行环境
 
@@ -79,7 +107,16 @@ bash follow.sh --agent '运行规划仿真'
 | `bash follow.sh --preview --local-qwen` | 本地模型选人和跟随规划 | 只读预演 |
 | `bash follow.sh --agent --motion-preview` | 在已配置的巡检图上预演站点任务 | 只读预演 |
 
-遇到巡检途中绕行、返程卡在转向或后退被打断时，可按[巡检与返程排查指南](docs/recovery.md)核对规划器做出的选择。
+实机操作前请阅读[设备与数据边界](SECURITY.md)。巡检需要先配置本地底图和观察点。首次联调可用 `--motion-preview` 查看起点定位与候选路线。
+
+<details>
+<summary>查看跟随规划器的三组离线轨迹</summary>
+
+![跟随规划器在直角转弯、绕过窄缝、后退重规划三个合成场景的轨迹](docs/assets/trajectories.svg)
+
+绿色为机身中心轨迹，黄色为目标，箭头表示停止时的朝向。三组场景均为合成仿真。
+
+</details>
 
 ## 系统结构
 
@@ -111,8 +148,13 @@ flowchart LR
 | [app](src/as2_agent/app/) · [core](core/) · [sdk](sdk/) | 实时循环、反馈与控制、点云处理、隔离设备进程 |
 | [tests](tests/) · [examples](examples/) · [docs](docs/) | 回归测试、可运行示例和操作手册 |
 
-## 结果与演示
+## 任务记录
 
-实机巡检每天向 `reports/inspection/daily/YYYY-MM-DD.csv` 追加检查时间、检查人、检查项目和检查情况。单轮 HTML 及结构化证据保存在 `reports/inspection/`，Agent 会话记录在 `reports/agent/`，跟随实验和可选录像在 `runs/`。
+| 本地路径 | 保存内容 |
+| --- | --- |
+| `reports/inspection/daily/YYYY-MM-DD.csv` | 每日追加检查时间、检查人、检查项目和检查情况 |
+| `reports/inspection/` | 单次巡检的 HTML 明细、取景和结构化证据 |
+| `reports/agent/` | Agent 对话与工具调用记录 |
+| `runs/` | 运动日志、路线回放及可选录像 |
 
-[查看原跟随项目的四段公开实机演示](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示) · [查看示例日报与复现方法](examples/README.md) · [贡献指南](CONTRIBUTING.md) · [依赖与许可](NOTICE.md)
+[文档索引](docs/README.md)　·　[离线示例](examples/README.md)　·　[执行链路](docs/architecture.md)　·　[参与开发](CONTRIBUTING.md)　·　[依赖与许可](NOTICE.md)
