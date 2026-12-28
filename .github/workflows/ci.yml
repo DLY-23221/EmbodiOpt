@@ -1,0 +1,49 @@
+name: Offline checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      AS2_PYTHON: python
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: pip
+      - name: Shell and dependency-free examples
+        run: |
+          bash -n follow.sh
+          bash follow.sh --help
+          python -S examples/agent_tools.py
+          python -S examples/inspection_report.py
+      - name: Install CPU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-arphic-uming python3-reportlab libgl1
+          python -m pip install --upgrade pip
+          python -m pip install 'torch==2.8.0+cpu' 'torchvision==0.23.0+cpu' --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python scripts/fetch_assets.py
+          echo "AS2_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+      - name: Isolated transport and regression suites
+        run: |
+          bash follow.sh --sdk-check
+          bash follow.sh --check
+      - name: Synthetic navigation
+        run: |
+          bash follow.sh --simulate --out "$RUNNER_TEMP/sim"
+          test -s "$RUNNER_TEMP/sim/routes.html"

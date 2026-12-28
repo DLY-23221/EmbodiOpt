@@ -1,0 +1,210 @@
+"""Measured, independently checked steps to free a station turn."""
+import math
+from copy import copy
+from types import SimpleNamespace
+
+import numpy as np
+
+from as2_agent.inspection.departure85 import MOVES
+from as2_agent.navigation.grid50 import PASSAGE, rot, wrap
+from as2_agent.navigation.lattice50 import corridor56, layers, sweep
+from as2_agent.navigation.recovery57 import yaw_path
+from as2_agent.inspection.semantic85 import project_fixed
+
+
+class TurnRecovery:
+    def __init__(self,reference):
+        self.fixed=None
+        if reference is not None and reference[2] is not None:
+            # A visit can start inside its arrival radius, before A* ever runs.
+            # Keep the full atlas even after the approach route is discarded.
+            from as2_agent.mapping.navigation99 import coarse
+            from place47 import CELL
+            grid,lo=reference[2:4]
+            rows=coarse(grid,lo,grid==100)
+            self.fixed=rows[rows[:,4]>0,:2]*CELL
+        self.reset()
+
+    def reset(self):
+        self.active=None
+        self.used=set()
+        self.retreat=None
+        self.replan_outside=False
+        self.reported=False
+
+    def accept_motion(self,kind):
+        # A transient veto keeps the same remaining distance. Once a
+        # different motion passes review, that reverse origin is obsolete.
+        if kind!="BACKUP" or self.active!="BACKUP":
+            self.retreat=None
+
+    @staticmethod
+    def preview(scene,mode,length,angle,odom,destination,radius,*,allow_exit=False,aim=None):
+        delta=np.asarray(MOVES[mode][0])*length
+        end=odom[:2]+rot(odom[2])@delta
+        outside=np.linalg.norm(end-destination)>radius
+        if outside and not allow_exit:
+            return 'OUTSIDE_STATION'
+        if aim is not None:
+            angle=wrap(math.atan2(*(aim-end)[::-1])-odom[2])
+        # Translation already needs the side strip or the mapped rear trail.
+        # This is the complete *future* in-place rotation, with no translation.
+        arc=yaw_path(scene,angle)
+        arc[:,:2]+=rot(scene.yaw)@delta
+        if sweep(scene,arc)!='CLEAR' or corridor56(scene,arc)<PASSAGE:
+            return 'TURN_STILL_BLOCKED'
+        return 'REPLAN_OUTSIDE' if outside else 'CLEAR'
+
+    @staticmethod
+    def front_contact(scene,angle):
+        """Check that the current turn actually sweeps a forward obstacle."""
+        for body,hits in layers(scene,yaw_path(scene,angle)):
+            margins=body.margins(PASSAGE/2)
+            near=body.near(hits,PASSAGE/2,margins)
+            if len(near):
+                contact=near[body.contacts(near,PASSAGE/2,margins)]
+                if np.any(contact[:,0]*body.c[0,0]+contact[:,1]*body.s[0,0]>.12):
+                    return True
+        return False
+
+    def step(self,planner,r,g,live,bound,pose,odom,diag,point,scan,radius,*,allow_exit=False,aim=None,entry_modes=None):
+        checks={}
+        status=diag['turn_recovery85']=dict(checks=checks)
+        diag['phase']='TURN_BLOCKED'
+        if not self.active and np.linalg.norm(g.twist)>.04:
+            status['waiting']='BRAKE'
+            return None
+        scene=project_fixed(bound,pose,self.fixed)
+        # Prefer the shorter step away from the turn. The other side may
+        # be the only way to free the trailing corner.
+        sides=('RIGHT','LEFT') if diag['heading85']>0 else ('LEFT','RIGHT')
+        options=entry_modes if entry_modes else (*sides,'BACKUP')
+        for mode in ([self.active] if self.active else options):
+            reverse=mode=='BACKUP'
+            kind='BACKUP' if reverse else 'SIDESTEP'
+            if not self.active:
+                if kind in self.used:
+                    checks[mode]='ALREADY_TRIED'
+                    continue
+                if reverse:
+                    if not (r.get('back57') and r.get('trail58')) or live.reverse_hold63:
+                        checks[mode]='REVERSE_DISABLED'
+                        continue
+                elif not r.get('side63') or not r.get('strips57',{}).get(mode.lower(),{}).get('raw_ok58'):
+                    checks[mode]='SIDE_SCAN'
+                    continue
+
+            # Reuse the stationary-goal departure controller. The temporary
+            # waypoint is the end of the probe, never the station or a new
+            # commanded distance. SideStep/Retreat own the fixed odometry anchor.
+            axis,step,reserve=MOVES[mode]
+            reach=step+reserve
+            waypoint=odom[:2]+rot(odom[2])@np.asarray(axis)*reach
+            goal=SimpleNamespace(target=waypoint,range_m=reach,standoff=0.)
+            attempt=copy(scene)
+            attempt.departure85=mode
+            may_exit=allow_exit and reverse and self.fixed is not None
+            def preview(length):
+                angle=wrap(entry_modes[mode]-pose[2]) if entry_modes else diag['heading85']
+                return self.preview(scene,mode,length,angle,odom,point.destination,radius,
+                                    allow_exit=may_exit,aim=aim)
+
+            # A clear turn may lie between a front jamb and a rear corner.
+            # Find it before constructing the distance, speed and brake proof.
+            if may_exit and not self.active and self.retreat is None:
+                if preview(step)=='TURN_STILL_BLOCKED':
+                    for cm in (17.5,15,12.5,10,7.5,5):
+                        if preview(cm/100)!='TURN_STILL_BLOCKED':
+                            attempt.reverse_limit85=cm/100
+                            break
+            if reverse and self.retreat is not None:
+                origin,length,origin_seq=self.retreat
+                status['origin_seq']=origin_seq
+                dx,dy=(odom[:2]-origin[:2])@rot(origin[2])
+                status['progress_m']=round(float(-dx),4)
+                if dx>.035 or abs(dy)>.05 or abs(wrap(odom[2]-origin[2]))>.10:
+                    checks[mode]='BACKUP_DEVIATION'
+                    self.active=None
+                    planner.reset_leg()
+                    return None
+                # If a strip was revoked, a fresh leg must check the rear
+                # again. Account for actual travel including braking drift.
+                if not self.active:
+                    attempt.reverse_limit85=float(min(length,length+dx))
+                    if attempt.reverse_limit85<.05:
+                        checks[mode]='AT_REVERSE_LIMIT'
+                        continue
+            trial=dict(r,nav50={},mission78=dict(r['mission78'],confirmed=True,
+                       range_m=reach,target_odom_m=waypoint.tolist(),
+                       dock_odom_m=point.destination.tolist(),epoch=point.epoch))
+            detail={}
+            action=planner.approach(trial,g,live,odom,detail,goal,scan,scene=attempt)
+            nav=trial['nav50']
+            starting=not self.active
+            if starting:
+                ready=(nav['mode']=='PREPARE_BACKUP' and action and planner.local.back is not None
+                       if reverse else nav['mode']=='PREPARE_SIDE' and planner.side.anchor is not None)
+                if not ready:
+                    reason=trial.get('rear58',{}).get('reason') if reverse else nav.get('side63',{}).get('reason')
+                    if reason in (None,'SUPPORTED','CLEAR'):
+                        reason=nav.get('attempt60',{}).get('phase',nav['mode'])
+                    checks[mode]=reason
+                    planner.reset_leg()
+                    continue
+                length=planner.local.back.length if reverse else step
+                checks[mode]=preview(length)
+                # A future pivot is useful for choosing a shorter distance,
+                # but a front obstruction can take several scans to clear.
+                # Only the current rear strip has been verified.
+                if (may_exit and checks[mode]=='TURN_STILL_BLOCKED'
+                        and self.front_contact(scene,diag['heading85'])):
+                    checks[mode]='REPLAN_AFTER_STEP'
+                if checks[mode] not in ('CLEAR','REPLAN_OUTSIDE','REPLAN_AFTER_STEP'):
+                    planner.reset_leg()
+                    continue
+                self.active=mode
+                if reverse and self.retreat is None:
+                    status['origin_seq']=r['seq']
+                    self.retreat=odom.copy(),length,r['seq']
+                status['distance_m']=length
+            status['direction']=mode
+            status['mode']=nav['mode']
+            if 'brake63' in nav:
+                status['brake63']=nav['brake63']
+            if nav.get('completed_leg67') is not None:
+                r['nav50']['completed_leg67']=nav['completed_leg67']
+                self.retreat=None
+                # Reassess from the measured endpoint. Outside the photo
+                # area, route around the obstruction before approaching again.
+                if may_exit and np.linalg.norm(odom[:2]-point.destination)>radius:
+                    self.replan_outside=True
+                if not may_exit or self.replan_outside:
+                    self.used.add(kind)
+            if not starting and (not action or nav['mode']!=kind):
+                # End this leg even when the strip was revoked. A new scan
+                # must prove the actual final heading before a turn can start.
+                self.active=None
+                if reverse and nav['mode'] in ('BACKUP_BLOCKED','BACKUP_BRAKE'):
+                    # Preserve the original endpoint during a transient veto.
+                    # A new attempt needs standstill, odometry and a fresh strip.
+                    if 'rear58' in trial:
+                        r['rear58']=trial['rear58']
+                        checks[mode]=trial['rear58']['reason']
+                elif reverse and nav.get('completed_leg67') is None:
+                    self.used.add(kind)
+                planner.reset_leg()
+                diag['phase']='STATION_REPLAN'
+                return None
+            if action and not reverse:
+                self.used.add(kind)
+            r['nav50'].update(nav)
+            r['mission78'].update(trial['mission78'])
+            if 'rear58' in trial:
+                r['rear58']=trial['rear58']
+            diag.update(detail)
+            return action
+        if not self.reported:
+            print('到站转向受阻，保留任务。右移、左移、后退复核',
+                  *[checks.get(d) for d in ('RIGHT','LEFT','BACKUP')],flush=True)
+            self.reported=True
+        return None

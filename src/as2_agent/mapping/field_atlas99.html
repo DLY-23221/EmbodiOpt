@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>实验室底图清理 · 笨笨 AS2</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff3f5;color:#173446;font:14px/1.5 system-ui,"Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1790px;margin:auto;padding:16px clamp(12px,2.3vw,38px)}header,nav,.row,.legend,.tools,.brand,.toggle,.frames{display:flex;gap:8px;align-items:center;flex-wrap:wrap}header,.row{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:22px;letter-spacing:.02em;font-weight:710}h2{font-size:15px}header{margin-bottom:13px}
+small,.muted,.legend,footer{font-size:12px;color:#516776}small{display:block}.brand{gap:12px}.brand svg{background:#123e49;color:#9ce5d1;border-radius:12px;padding:9px}
+button,select,.file{line-height:1.4;font-family:inherit;font-size:13px;cursor:pointer;border-radius:7px;border:1px solid #cdd9de;background:white;color:#1b3e50;padding:7px 11px;white-space:nowrap}
+button:hover,.file:hover,select:hover{border-color:#238474;background:#f1faf7}button:disabled{opacity:.48;cursor:default}
+button.active,button[aria-pressed=true],button.primary{background:#0a7066;border-color:#0a7066;color:#fff}
+button:focus-visible,select:focus-visible,input:focus-visible,.file:focus-within{outline:3px solid #e59a18;outline-offset:2px}
+input{accent-color:#0a7066;margin:0}label{cursor:pointer}input[type=checkbox]{width:15px;height:15px;flex-shrink:0}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 332px;gap:14px;align-items:start}article,section,dialog{border-radius:14px;background:#fff;border:1px solid #d6e0e4;overflow:hidden;box-shadow:0 3px 10px #17344605}
+article{position:sticky;top:8px}nav{padding:11px;gap:6px}.spacer{flex:1}.sep{width:1px;height:19px;background:#ccd9dd;margin:0 4px}
+.tools{padding:9px 13px;gap:12px 16px;background:#f8fafb;border-top:1px solid #e1e8eb;font-size:13px}
+.toggle{display:inline-flex;gap:6px;flex-wrap:nowrap}#scene{position:relative;height:clamp(450px,calc(100vh - 270px),970px);background:#e5ebee;overflow:hidden;border-block:1px solid #cedcdf}
+canvas{display:block}#map{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+#buttons{position:absolute;right:12px;top:12px;display:flex;flex-direction:column;gap:4px}#buttons button{font-size:18px;font-weight:650;padding:5px 11px}
+#locator{position:absolute;bottom:13px;right:13px;width:clamp(122px,20%,194px);padding:4px;background:white;border:1px solid #b4c5ce;border-radius:10px;box-shadow:0 3px 10px #17344619}
+#mini{width:100%;height:auto;aspect-ratio:1.29;cursor:crosshair}#locator small{margin-top:3px;text-align:center}#coord{position:absolute;bottom:12px;left:12px;background:#123041ed;color:white;padding:6px 10px;border-radius:7px;font-size:12px;pointer-events:none}
+.legend{padding:10px 12px;gap:7px 16px}.legend span{display:flex;align-items:center;gap:5px}i{display:inline-block;width:11px;height:11px;border-radius:3px;background:var(--color)}
+#hint{padding:0 12px 10px;color:#32605e;font-size:13px}
+aside{display:grid;gap:12px}section{padding:14px}.tag{font-size:12px;border-radius:6px;padding:3px 7px;background:#ffe8e7;color:#a22930;font-weight:620}
+#detail{display:flex;align-items:center;gap:13px;margin:10px 0}#magnify{width:114px;height:114px;background:#f3f6f7;border-radius:8px;flex-shrink:0}
+#status{font-size:14px;font-weight:650}#cellpos{font-size:14px;margin:3px 0 4px}
+#pick{width:100%;margin-top:9px}#numbers{display:grid;grid-template-columns:repeat(3,1fr);text-align:center;border-radius:10px;background:#f0f5f6;margin:9px 0;padding:9px 0}
+#numbers b{font-size:21px;display:block}#numbers div+div{border-left:1px solid #dae5ea}
+#check{display:flex;gap:7px;align-items:flex-start;font-size:13px;margin:10px 0 12px}#check input{margin-top:2px}
+#count{color:#087267}#save{flex:1}#note{color:#426677;font-size:12px;margin-top:8px}.btnrow{display:flex;gap:8px}#allow{margin-top:9px;gap:12px;font-size:13px}
+.frames{background:#dee7eb;padding:4px;border-radius:10px;gap:3px}.frames button{border-color:transparent;background:transparent;font-weight:560}.frames button.active{background:white;color:#15584f;box-shadow:0 2px 5px #22435714}
+footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:12px}
+#shot{width:min(1080px,94vw);color:inherit;padding:14px}#shot::backdrop{background:#0b1e31ac}#shot img{margin-top:10px;display:block;width:100%;max-height:78vh;object-fit:contain}
+@media(max-width:1030px){.layout{grid-template-columns:minmax(0,1fr) 304px}.sep{display:none}nav button{padding:7px 9px}}
+@media(max-width:850px){main{padding:10px}.layout{grid-template-columns:1fr}article{position:static}#scene{height:57vh;min-height:385px}aside{grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))}header{gap:10px}#locator{width:109px}#locator small{display:none}#coord{max-width:57%;font-size:11px}.tools{gap:8px 12px}nav{gap:4px}.spacer{display:none}.frames button{font-size:12px;padding:7px 9px}}
+#magnify{cursor:crosshair}#pick{color:#086b5d;border-color:#a7d2c9;background:#f5fbf9}#candidates{font-size:11px}
+</style></head>
+<body><main>
+<header>
+ <div class="brand"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m2 5 7-2 6 2 7-2v16l-7 2-6-2-7 2zM9 3v16M15 5v16"/><path d="m5 13 5-4 5 3 4-4" stroke="#fff"/></svg>
+ <div><h1>实验室底图清理</h1><small id="caption"></small></div></div>
+ <div class="brand"><div class="frames" id="frames"></div><button id="camera">查看现场画面</button></div>
+</header>
+<div class="layout">
+<article>
+<nav aria-label="地图工具">
+ <button data-mode="view">查看</button><button data-mode="paint">点选</button><button data-mode="box">框选</button><button data-mode="restore">恢复</button>
+ <span class="sep"></span><button id="undo">撤销</button><button id="redo">重做</button><button id="compare" aria-pressed="false">原图</button>
+ <span class="spacer"></span><button id="home">定位标记</button><button id="full">全图</button>
+</nav>
+<div class="tools">
+ <label class="toggle"><input type="checkbox" id="guide" checked>机身与轨迹</label>
+ <label class="toggle"><input type="checkbox" id="live" checked>局部边界</label>
+ <label class="toggle"><input type="checkbox" id="floor">当帧地面</label>
+ <label class="toggle"><input type="checkbox" id="overlap" checked title="底图占用格有至少三帧地面，整趟确认占用和其他警示都为零。仅供人工复核。">地面重叠待核</label>
+ <select id="jump" aria-label="巡检点定位"><option value="">跳到巡检点</option></select>
+</div>
+<div id="scene">
+ <canvas id="map" tabindex="0" aria-label="巡检图，红色标出待核对的规划格"></canvas>
+ <div id="buttons"><button id="plus" aria-label="放大">＋</button><button id="minus" aria-label="缩小">−</button></div>
+ <div id="locator"><canvas id="mini" aria-label="实验室全图"></canvas><small>点击全图切换位置</small></div>
+ <div id="coord">地图坐标 · 米</div>
+</div>
+<div class="legend">
+ <span><i style="--color:#ea3d4f"></i>核对格</span><span><i style="--color:#29475b"></i>较高结构</span>
+ <span><i style="--color:#da9a43"></i>低矮占用</span><span><i style="--color:#8366bc"></i>含下陷</span>
+ <span><i style="--color:#fff;box-shadow:inset 0 0 0 1px #bbcdd1"></i>地面</span><span><i style="--color:#dfe6e9"></i>未知</span>
+ <span><i style="--color:#ef7626;border-radius:50%"></i>局部边界</span><span><i style="--color:#1c6ace"></i>机身</span>
+ <span><i style="--color:#cd34aa"></i>重叠待核</span><span><i style="--color:#00b894"></i>已选清除</span>
+</div>
+<div id="hint" role="status"></div>
+</article>
+<aside>
+<section>
+ <div class="row"><h2>核对规划格 · 5 cm</h2><span class="tag" id="tag">已占用</span></div>
+ <div id="detail"><canvas id="magnify" aria-label="规划格覆盖的细栅格"></canvas><div>
+ <div id="status"></div><div id="cellpos"></div><small id="relative"></small><small id="types"></small></div></div>
+ <small id="desc"></small>
+ <button id="pick">选中此格内的占用</button>
+</section>
+<section>
+ <div class="row"><h2>整趟雷达记录</h2><small id="samples"></small></div>
+ <div id="numbers"><div><b id="seen"></b><small>地面帧</small></div><div><b id="hits"></b><small>确认占用帧</small></div><div><b id="warn"></b><small>其他警示帧</small></div></div>
+ <small id="evidence"></small>
+ <div class="row" style="margin-top:9px"><button id="prev">上一处</button><small id="candidates"></small><button id="next">下一处</button></div>
+</section>
+<section>
+ <div class="row"><h2>清理标注</h2><b id="count">0 格</b></div>
+ <small>仅选 2 cm 占用格。下方筛选只影响新增选择。</small>
+ <div class="tools" id="allow"><label class="toggle"><input id="low" type="checkbox" checked>低矮</label><label class="toggle"><input id="high" type="checkbox" checked>结构</label><label class="toggle"><input id="drop" type="checkbox">下陷</label></div>
+ <label id="check"><input type="checkbox" id="confirm">我已到现场核实所选格子地面正常，没有实物阻挡。</label>
+ <div class="btnrow"><button class="primary" id="save" disabled>导出清理标注</button><button id="load">导入标注</button><input type="file" id="file" hidden accept=".json,application/json"></div>
+ <div id="note" role="status">只导出新增标注，原底图不变。</div>
+</section>
+</aside>
+</div>
+<footer><span id="revision"></span><span>本机离线 · 坐标沿用巡检底图 · 未连接运控</span></footer>
+<dialog id="shot"><div class="row"><h2 id="which"></h2><button id="close">关闭</button></div><img id="image" alt="此次巡检实机画面"></dialog>
+</main>
+<script type="application/json" id="data">__ATLAS_REVIEW__</script>
+<script>
+'use strict';
+
+
+const $=id=>document.getElementById(id), put=(id,v)=>$(id).textContent=v;
+const D=JSON.parse($('data').textContent), {base}=D;
+const [nx,ny]=base.shape_xy,[ox,oy]=base.origin_index,unit=base.cell_m;
+const labels=Uint8Array.from(atob(D.labels),ch=>ch.charCodeAt(0));
+const occupied=id=>Number.isInteger(id)&&labels[id]>0&&labels[id]<8;
+const allowed=id=>occupied(id)&&(!(labels[id]&1)||$('low').checked)&&
+  (!(labels[id]&2)||$('high').checked)&&(!(labels[id]&4)||$('drop').checked);
+const bins=new Map(D.counts.map(v=>[v.slice(0,2).join(),v.slice(2)]));
+const overlap=D.counts.filter(([, ,g,h,w])=>g>=3 && !h && !w).sort((a,b)=>b[2]-a[2]);
+// Group eight-connected suggestions for browsing only. Never infer a selection from them.
+const patches=[],membership=new Map();
+{
+  const cells=new Set(overlap.map(([x,y])=>[x,y].join()));
+  for(const [x,y] of overlap) {
+    if(!cells.delete([x,y].join()))continue;
+    const patch=[[x,y]];
+    for(const [a,b] of patch){
+      membership.set([a,b].join(),patches.length);
+      for(let i=a-1;i<=a+1;i++)for(let j=b-1;j<=b+1;j++)
+        if(cells.delete([i,j].join()))patch.push([i,j]);
+    }
+    patches.push(patch);
+  }
+}
+const sites={...D.stations}, names={'CART-C':'小车区','ROBOT-C':'机器人区','MEETING-C':'会议室门外',
+ 'MEETING-L':'会议室左侧','MEETING-R':'会议室右侧','EXT-A-C':'灭火器 A','EXT-B-C':'灭火器 B',
+ 'EXT-C-C':'灭火器 C','CART-L':'小车区左侧','CART-R':'小车区右侧',HOME:'返回点'};
+if(D.home)sites.HOME=D.home;
+const canvas=$('map'),mini=$('mini'),inset=$('magnify'), pi=Math.PI;
+const theta=D.axes*pi/180, c=Math.cos(theta), s=Math.sin(theta);
+const axes=([x,y])=>[c*x+s*y,s*x-c*y]; // The reflection for screen Y makes this self-inverse.
+const centre=([qx,qy])=>[qx/20,qy/20], plan=([x,y])=>[Math.round(x*20),Math.round(y*20)];
+const idAt=(i,j)=>i<0||j<0||i>=nx||j>=ny?-1:i*ny+j;
+const fine=([x,y])=>idAt(Math.floor(x/unit)-ox,Math.floor(y/unit)-oy);
+const corner=(i,j)=>[(i+ox)*unit,(j+oy)*unit];
+const xyFor=id=>corner(Math.floor(id/ny)+.5,id%ny+.5);
+function group(q) {
+  // Same positive-area overlap as navigation99.coarse, including negative map coordinates.
+  const [a,b]=q.map((v,k)=>Math.floor((v*50-25)/20)-base.origin_index[k]);
+  const [u,v]=q.map((v,k)=>Math.floor((v*50+24)/20)-base.origin_index[k]);
+  const out=[];
+  for(let i=a;i<=u;i++)for(let j=b;j<=v;j++)out.push({i,j,id:idAt(i,j)});
+  return out;
+}
+let frame=D.frames[0], q=frame.target.xy.slice(), mode='view',original=false,drag=null,box=null;
+let w,h,cam,overview,mag,requested=false;
+const selected=new Set(),undo=[],redo=[];
+const colour=t=>t===8?'#ffffff':!t?'#dfe6e9':t&4?'#8366bc':t&2?'#29475b':'#da9a43';
+const ink='#173446',red='#ea3d4f',blue='#1c6ace',orange='#ef7626',green='#00b894';
+const bitmap=document.createElement('canvas');
+bitmap.width=nx;bitmap.height=ny;
+const raster=bitmap.getContext('2d'), pixels=raster.createImageData(nx,ny);
+const pal=Array.from({length:9},(_,v)=>colour(v).slice(1).match(/../g).map(t=>parseInt(t,16)));
+const ext=[Infinity,Infinity,-Infinity,-Infinity];
+for(let i=0;i<nx;i++)for(let j=0;j<ny;j++) {
+  const code=labels[i*ny+j], idx=4*(j*nx+i), rgb=pal[code];
+  pixels.data[idx]=rgb[0];pixels.data[idx+1]=rgb[1];pixels.data[idx+2]=rgb[2];pixels.data[idx+3]=255;
+  if(code) {
+    const [x,y]=axes(corner(i+.5,j+.5));
+    ext[0]=Math.min(ext[0],x);ext[1]=Math.min(ext[1],y);
+    ext[2]=Math.max(ext[2],x);ext[3]=Math.max(ext[3],y);
+  }
+}
+raster.putImageData(pixels,0,0);
+function fit(width,height) {
+  const [x,y,x2,y2]=ext;
+  return {x:(x+x2)/2,y:(y+y2)/2,z:Math.min(width/(x2-x+1.4),height/(y2-y+1.4)),w:width,h:height};
+}
+function screen(p,V=cam) {
+  const [x,y]=axes(p);
+  return [V.w/2+(x-V.x)*V.z,V.h/2+(y-V.y)*V.z];
+}
+function world([x,y],V=cam) {
+  return axes([V.x+(x-V.w/2)/V.z,V.y+(y-V.h/2)/V.z]);
+}
+function project(ctx,V) {
+  ctx.save();ctx.translate(V.w/2-V.z*V.x,V.h/2-V.z*V.y);
+  ctx.transform(c*V.z,s*V.z,s*V.z,-c*V.z,0,0);
+  ctx.imageSmoothingEnabled=false;
+}
+function start(el) {
+  const ratio=Math.min(devicePixelRatio||1,2),a=Math.round(el.clientWidth*ratio),b=Math.round(el.clientHeight*ratio);
+  if(el.width!==a||el.height!==b){el.width=a;el.height=b}
+  const ctx=el.getContext('2d');
+  ctx.setTransform(a/el.clientWidth,0,0,b/el.clientHeight,0,0);
+  ctx.fillStyle='#dfe6e9';ctx.fillRect(0,0,el.clientWidth,el.clientHeight);
+  ctx.lineCap='round';ctx.lineJoin='round';
+  return ctx;
+}
+function line(ctx,points,stroke,width,dash=[]) {
+  if(!points.length)return;
+  ctx.beginPath();for(const [x,y] of points)ctx.lineTo(x,y);
+  ctx.lineWidth=width;ctx.strokeStyle=stroke;ctx.setLineDash(dash);ctx.stroke();ctx.setLineDash([]);
+}
+function dot(ctx,[x,y],r,fill,stroke,width=1) {
+  ctx.beginPath();ctx.arc(x,y,r,0,2*pi);
+  if(fill){ctx.fillStyle=fill;ctx.fill()}
+  if(stroke){ctx.lineWidth=width;ctx.strokeStyle=stroke;ctx.stroke()}
+}
+function label(ctx,[x,y],text,tint,dx=0,dy=0) {
+  if(x<-5||y<-5||x>w+5||y>h+5)return;
+  ctx.font='600 12px system-ui, sans-serif';
+  const tw=ctx.measureText(text).width+16;
+  const a=Math.max(5,Math.min(w-tw-5,x+dx-tw/2)),b=Math.max(5,Math.min(h-29,y+dy-12));
+  if(dx||dy)line(ctx,[[x,y],[a+tw/2,b+12]],tint,1.5);
+  ctx.fillStyle=tint;ctx.beginPath();ctx.roundRect(a,b,tw,24,6);ctx.fill();
+  ctx.fillStyle='#fff';ctx.fillText(text,a+8,b+16);
+}
+function mapBase(ctx,V){
+  project(ctx,V);
+  ctx.drawImage(bitmap,ox*unit,oy*unit,nx*unit,ny*unit);
+  ctx.restore();
+}
+function drawSelected(ctx,V) {
+  if(!original&&selected.size) {
+    project(ctx,V);
+    const size=Math.max(unit,1.4/V.z);
+    ctx.fillStyle=green;
+    for(const id of selected){const [x,y]=xyFor(id);ctx.fillRect(x-size/2,y-size/2,size,size)}
+    ctx.restore();
+  }
+}
+function local([u,v]) {
+  const [x,y,a]=frame.pose;
+  return [x+Math.cos(a)*u-Math.sin(a)*v,y+Math.sin(a)*u+Math.cos(a)*v];
+}
+function drawBody(ctx){
+  const [l,b]=D.half;
+  const trail=D.track.filter(p=>p[0]<=frame.seq).map(p=>screen(p.slice(1)));
+  line(ctx,[...trail,screen(frame.pose)],blue,2.5,[6,5]);
+  const corners=[[l,b],[l,-b],[-l,-b],[-l,b],[l,b]].map(p=>screen(local(p)));
+  line(ctx,corners,blue,2.1);ctx.fillStyle='#1c6ace26';ctx.fill();
+  const arrow=[[0,0],[.305,0],[.22,.065],[.305,0],[.22,-.065]].map(p=>screen(local(p)));
+  line(ctx,arrow,'#fff',6);line(ctx,arrow,blue,3);
+  dot(ctx,screen(frame.pose),4.5,blue,'#fff',1.5);
+}
+
+
+function drawMain(){
+  const ctx=start(canvas),z=cam.z;
+  mapBase(ctx,cam);
+  if(original)return;
+  const step=z>=500?.1:z>=100?.5:z>=45?1:2;
+  const [u,v]=screen([0,0]),inc=step*z;
+  for(let x=(u%inc+inc)%inc;x<w;x+=inc)line(ctx,[[x,0],[x,h]],'#20394718',1);
+  for(let y=(v%inc+inc)%inc;y<h;y+=inc)line(ctx,[[0,y],[w,y]],'#20394718',1);
+  if($('floor').checked) {
+    ctx.fillStyle='#18abce46';
+    const r=Math.max(1,z*.022);
+    for(const [i,j] of frame.floor)dot(ctx,screen(local([i/20,j/20])),r,'#18abce46');
+  }
+  if($('overlap').checked) {
+    project(ctx,cam);
+    const here=membership.get(q.join()),size=Math.max(.05,2/z);
+    for(const [idx,patch] of patches.entries()){
+      ctx.fillStyle=here===undefined||here===idx?'#cd34aa99':'#cd34aa52';
+      for(const [i,j] of patch)ctx.fillRect(i/20-size/2,j/20-size/2,size,size);
+    }
+    ctx.restore();
+  }
+  drawSelected(ctx,cam);
+  const body=screen(frame.pose),mark=screen(centre(frame.target.xy));
+  if($('guide').checked) {
+    for(const [key,zone] of Object.entries(D.zones)){
+      const coords=zone.polygon.map(p=>screen(p));
+      if(coords.length)line(ctx,[...coords,coords[0]],'#1373629c',1.7,[6,5]);
+      if(zone.door?.length===2){
+        const [a,b]=zone.door.map(p=>screen(p));
+        line(ctx,[a,b],'#148574',5);
+        if(z>80)label(ctx,[(a[0]+b[0])/2,(a[1]+b[1])/2],'会议室门口','#126f64',-59,0);
+      }
+    }
+    for(const [key,p] of Object.entries(sites)) {
+      const pos=screen(p);
+      if(z<65&&!key.endsWith('-C')&&key!=='HOME')continue;
+      dot(ctx,pos,4,'#167161','white',1.3);
+      if(z<65) {
+        const [dx,dy]=({'EXT-B-C':[66,4],'MEETING-C':[-52,-23],'HOME':[24,24]})[key]||[0,-18];
+        label(ctx,pos,names[key]||key,'#116b60',dx,dy);
+      }
+      else if(w>520 && (key==='MEETING-C'||key==='HOME'||Math.hypot(pos[0]-w/2,pos[1]-h/2)<140))
+        label(ctx,pos,names[key]||key,'#116b60',key==='MEETING-C'?-60:0,-24);
+    }
+    drawBody(ctx);
+  }
+  if($('live').checked){
+    let nearest=null,dist=Infinity;
+    for(const p of frame.edges||[]){
+      dot(ctx,screen(local(p)),Math.max(2,Math.min(.013*z,6)),orange);
+      const d=Math.hypot(...p);
+      if(p[1]<0&&d<dist){nearest=p;dist=d}
+    }
+    for(const [i,j] of frame.hits)
+      dot(ctx,screen(local([i/20,j/20])),Math.max(1.6,.018*z),'#ad5005','#fff',.6);
+    if(nearest&&z>74){
+      const end=screen(local(nearest));
+      dot(ctx,end,6,orange,'white',1.5);
+      if($('guide').checked)line(ctx,[body,end],'#c76516',1.3,[4,4]);
+      label(ctx,end,'右侧局部边界 '+Math.round(dist*100)+' cm','#a64a13',w>520?73:0,w>520?42:31);
+    }
+  }
+  if($('guide').checked&&z>=65)line(ctx,[body,mark],red,1.6,[4,4]);
+  highlight(ctx,frame.target.xy,cam,red);
+  if(z>=65)label(ctx,mark,'底图占用 '+Math.round(Math.hypot(...frame.target.body)*100)+' cm','#c5213b',84,-43);
+  if(q.join()!==frame.target.xy.join())highlight(ctx,q,cam,'#00756a');
+  if(drag?.ids?.size){
+    ctx.fillStyle=drag.tool==='restore'?'#e45578':green;
+    const size=Math.max(3,z*unit);
+    for(const id of drag.ids){const [x,y]=screen(xyFor(id));ctx.fillRect(x-size/2,y-size/2,size,size)}
+  }
+  if(box) {
+    ctx.fillStyle='#039b7733';ctx.fillRect(...box);
+    ctx.strokeStyle='#097262';ctx.lineWidth=1.6;ctx.strokeRect(...box);
+  }
+  const span=[.02,.05,.10,.20,.50,1,2,5,10].filter(n=>n*z<123).pop()||.02;
+  const len=span*z;
+  ctx.fillStyle='#ffffffec';ctx.beginPath();ctx.roundRect(11,11,len+22,43,6);ctx.fill();
+  ctx.font='600 12px system-ui,sans-serif';ctx.fillStyle=ink;
+  ctx.fillText(span>=1?span+' m':Math.round(span*100)+' cm',22,30);
+  line(ctx,[[22,37],[22,42],[22+len,42],[22+len,37]],ink,2);
+}
+function highlight(ctx,key,V,tint){
+  const p=centre(key),pt=screen(p,V),zoom=V.z;
+  project(ctx,V);
+  ctx.lineWidth=2/zoom;ctx.strokeStyle=tint;
+  ctx.strokeRect(p[0]-.025,p[1]-.025,.05,.05);
+  ctx.restore();
+  const r=Math.max(12,zoom*.036+4);
+  dot(ctx,pt,r,null,'white',5);dot(ctx,pt,r,null,tint,2.7);
+  for(let n=0;n<4;n++){
+    const a=n*pi/2,ray=d=>[pt[0]+d*Math.cos(a),pt[1]+d*Math.sin(a)];
+    line(ctx,[ray(r-2),ray(r+5)],tint,2);
+  }
+}
+function drawMini() {
+  const ctx=start(mini);
+  overview=fit(mini.clientWidth,mini.clientHeight);
+  mapBase(ctx,overview);
+  drawSelected(ctx,overview);
+  const p=screen(centre(frame.target.xy),overview),centrePx=screen(world([w/2,h/2]),overview);
+  const sx=w*overview.z/cam.z,sy=h*overview.z/cam.z;
+  ctx.fillStyle='#1872ce1d';ctx.strokeStyle=blue;ctx.lineWidth=1.4;
+  const rect=[centrePx[0]-sx/2,centrePx[1]-sy/2,sx,sy];
+  ctx.fillRect(...rect);ctx.strokeRect(...rect);
+  dot(ctx,p,4,red,'#fff',1.2);
+}
+function drawInset() {
+  const ctx=start(inset),[x,y]=centre(q),[u,v]=axes([x,y]);
+  const width=inset.clientWidth,height=inset.clientHeight;
+  mag={w:width,h:height,x:u,y:v,z:Math.min(width,height)/.119};
+  project(ctx,mag);
+  for(const {i,j,id} of group(q)){
+    const a=corner(i,j);
+    ctx.fillStyle=!original&&selected.has(id)?green:colour(labels[id]);
+    ctx.fillRect(...a,unit,unit);
+    ctx.strokeStyle='#b3c4ca';ctx.lineWidth=.7/mag.z;ctx.strokeRect(...a,unit,unit);
+  }
+  ctx.lineWidth=2/mag.z;ctx.strokeStyle=red;ctx.strokeRect(x-.025,y-.025,.05,.05);
+  ctx.restore();
+}
+function draw() {
+  requested=false;drawMain();drawMini();drawInset();
+}
+function refresh(){if(!requested){requested=true;requestAnimationFrame(draw)}}
+function focusAt(point,span=4,dy=0){
+  const [x,y]=axes(point);
+  cam={x,y:y-(w>520?dy:0),z:Math.min(w/(span*1.25),h/span),w,h};
+  refresh();
+}
+function zoom(t,point=[w/2,h/2]) {
+  const [x,y]=axes(world(point));
+  cam.z=Math.min(2400,Math.max(fit(w,h).z*.75,cam.z*t));
+  cam.x=x-(point[0]-w/2)/cam.z;cam.y=y-(point[1]-h/2)/cam.z;
+  refresh();
+}
+function resize() {
+  w=canvas.clientWidth;h=canvas.clientHeight;
+  if(!cam)focusAt(centre(frame.target.xy),3.9,.47);
+  else {cam.w=w;cam.h=h;refresh()}
+}
+
+
+function changesHere(){
+  const ids=group(q).map(x=>x.id).filter(occupied);
+  const add=ids.filter(id=>allowed(id)&&!selected.has(id));
+  if(add.length)return [add,true];
+  return [ids.filter(id=>selected.has(id)),false];
+}
+function details(){
+  const ids=group(q).map(x=>x.id),floor=ids.filter(i=>labels[i]===8).length;
+  const occ=ids.filter(occupied),unknown=ids.length-floor-occ.length;
+  const next=occ.filter(id=>!selected.has(id)),tag=occ.length?'已占用':unknown?'未知':'地面';
+  put('tag',tag);$('tag').style.cssText=occ.length?'':'background:#eaf2f1;color:#185e5a';
+  put('status',occ.length+' 占用 · '+floor+' 地面 · '+unknown+' 未知');
+  const [x,y]=centre(q),[px,py,yaw]=frame.pose;
+  const u=(x-px)*Math.cos(yaw)+(y-py)*Math.sin(yaw);
+  const v=-(x-px)*Math.sin(yaw)+(y-py)*Math.cos(yaw);
+  const cm=n=>(100*Math.abs(n)).toFixed(1);
+  put('cellpos','('+x.toFixed(2)+', '+y.toFixed(2)+') m');
+  put('relative','距机身中心 '+cm(Math.hypot(u,v))+' cm');
+  put('types',(v<0?'右 ':'左 ')+cm(v)+' · '+(u<0?'后 ':'前 ')+cm(u)+' cm');
+  const t=occ.reduce((s,i)=>s|labels[i],0);
+  const title=[t&1?'低矮 LOW':'',t&2?'结构 WALL':'',t&4?'下陷 DROP':''].filter(Boolean).join('、');
+  const msg=occ.length?title+'。红框内只要与占用细格相交，规划格就记为占用。':'红框为 5 cm 规划格，外侧显示相交的 2 cm 细格。';
+  const preview=next.length===occ.length?'':' 已选 '+(occ.length-next.length)+' 格，预览为'+(next.length?'占用':unknown?'未知':'地面')+'。';
+  put('desc',msg+preview);
+  const [affected,adding]=changesHere();
+  $('pick').disabled=original||!affected.length;
+  put('pick',!affected.length?'此处没有可选占用':(adding?'选中此处 ':'恢复此处 ')+affected.length+' 个占用细格');
+  const values=bins.get(q.join())||(occ.length?[0,0,0]:['—','—','—']);
+  ['seen','hits','warn'].forEach((id,i)=>put(id,values[i]));
+  const [g,hits,warn]=values;
+  const covered=frame.floor.some(([i,j])=>i===Math.round(u*20)&&j===Math.round(v*20));
+  const index=membership.get(q.join());
+  put('candidates',index===undefined?'重叠待核 '+patches.length+' 处':
+    (index+1)+' / '+patches.length+' 处 · '+patches[index].length+' 格');
+  $('candidates').title='整趟共有 '+overlap.length+' 个重叠格，相邻的归为一处。切换区域只定位，不选中。';
+  const judgement=!occ.length?'只统计底图占用格。':hits||warn?'本次有占用或警示记录，请核对实物。':
+    g?'地面与底图占用重叠，可能受定位偏差或悬空物影响。':'没有足够的现场记录。';
+  put('evidence','第 '+frame.seq+' 帧'+(covered?'有地面回波。':'未记录该处地面。')+judgement);
+  put('coord','规划格 ['+q.join(', ')+']  ·  '+x.toFixed(2)+' , '+y.toFixed(2)+' m');
+  refresh();
+}
+function controls(){
+  $('undo').disabled=original||!undo.length;
+  $('redo').disabled=original||!redo.length;
+  $('confirm').disabled=original||!selected.size;
+  $('save').disabled=$('confirm').disabled||!$('confirm').checked;
+  $('load').disabled=original;
+  $('next').disabled=$('prev').disabled=original||!patches.length;
+  for(const el of document.querySelectorAll('.toggle input'))el.disabled=original;
+  put('count',selected.size+' 格');
+  for(const el of document.querySelectorAll('[data-mode]')){
+    el.classList.toggle('active',mode===el.dataset.mode);
+    el.disabled=original&&el.dataset.mode!=='view';
+  }
+  $('compare').setAttribute('aria-pressed',String(original));
+  canvas.style.cursor=mode==='view'?'grab':'crosshair';
+  const help={
+    view:'点击查看，滚轮缩放，拖动平移。放大图中的红框是规划格，点击其中的占用细格可单独选取。',
+    paint:'点击或拖过要清理的 2 cm 占用格。右键拖动平移，放大后更容易选准。',
+    box:'拖出矩形，选择中心位于框内的占用细格。按 Esc 取消，右键拖动平移。',
+    restore:'点击或拖过绿色细格，取消清理标注。右键拖动平移。'};
+  put('hint',original?'正在对照本次使用的底图，点击「原图」返回编辑。':help[mode]+
+    ($('overlap').checked?' 紫红色为本趟待核区域，至少 3 帧地面，未记录确认占用或警示。':'')+
+    ($('floor').checked?' 浅蓝色为当帧地面。':''));
+  details();
+}
+function record(ids,add,history=true) {
+  const changed=Array.from(new Set(ids)).filter(i=>occupied(i)&&selected.has(i)!==add);
+  if(!changed.length||original)return 0;
+  for(const id of changed){if(add)selected.add(id);else selected.delete(id)}
+  if(history) {undo.push({ids:changed,add});redo.length=0}
+  $('confirm').checked=false;
+  put('note','本次'+(add?'选中 ':'恢复 ')+changed.length+' 格。导出后才会保留标注，原底图不变。');
+  controls();return changed.length;
+}
+function travel(from,to,invert) {
+  if(original||!from.length)return;
+  const change=from.pop();to.push(change);
+  record(change.ids,invert?!change.add:change.add,false);
+}
+$('undo').onclick=()=>travel(undo,redo,true);
+$('redo').onclick=()=>travel(redo,undo,false);
+$('pick').onclick=()=>record(...changesHere());
+$('compare').onclick=()=>{original=!original;mode='view';controls()};
+$('confirm').onchange=controls;
+for(const el of document.querySelectorAll('[data-mode]'))el.onclick=()=>{mode=el.dataset.mode;controls()};
+for(const el of document.querySelectorAll('.toggle input'))el.onchange=controls;
+function switchFrame(f) {
+  original=false;
+  frame=f;q=f.target.xy.slice();
+  for(const b of $('frames').children)b.classList.toggle('active',Number(b.dataset.seq)===frame.seq);
+  put('caption',D.atlas+'  ·  会议室巡检  /  '+f.t.toFixed(2)+' 秒');
+  $('camera').disabled=!f.photo;
+  focusAt(centre(q),3.9,.47);
+  controls();
+}
+$('camera').onclick=()=>{
+  put('which','巡检现场画面 · 第 '+frame.photo_seq+' 帧'+(frame.photo_seq===frame.seq?'':'（地图第 '+frame.seq+' 帧的邻近截图）'));
+  $('image').src='data:image/jpeg;base64,'+frame.photo;
+  $('shot').showModal();
+};
+$('close').onclick=()=>$('shot').close();
+for(const f of D.frames) {
+  const el=document.createElement('button');
+  el.dataset.seq=f.seq;el.textContent='第 '+f.seq+' 帧';el.onclick=()=>switchFrame(f);
+  $('frames').append(el);
+}
+$('home').onclick=()=>switchFrame(D.frames[0]);
+$('full').onclick=()=>{cam=fit(w,h);refresh()};
+function buttonZoom(t) {
+  const [x,y]=screen(centre(q));
+  zoom(t,x>=0&&x<w&&y>=0&&y<h?[x,y]:[w/2,h/2]);
+}
+$('plus').onclick=()=>buttonZoom(1.6);$('minus').onclick=()=>buttonZoom(1/1.6);
+for(const key in sites)$('jump').add(new Option(names[key]||key,key));
+$('jump').onchange=()=>{
+  const p=sites[$('jump').value];
+  if(!p)return;
+  q=plan(p);focusAt(p,4.6);details();$('jump').value='';
+};
+function browse(delta) {
+  const n=patches.length;
+  if(!n||original)return;
+  const i=membership.get(q.join());
+  const k=i===undefined?(delta>0?0:n-1):(i+delta+n)%n;
+  q=patches[k][0];$('overlap').checked=true;
+  const pts=patches[k].map(p=>axes(centre(p)));
+  const bounds=[0,1].map(j=>{
+    const coords=pts.map(p=>p[j]),a=Math.min(...coords),b=Math.max(...coords);
+    return [(a+b)/2,b-a];
+  });
+  const [[x,sx],[y,sy]]=bounds;
+  focusAt(axes([x,y]),Math.max(1.6,sy+.75,(sx+.75)*h/w));
+  controls();
+}
+$('prev').onclick=()=>browse(-1);$('next').onclick=()=>browse(1);
+put('revision','底图 '+D.atlas+' · '+base.revision.slice(0,12)+'  /  任务 '+D.run.split('_').pop().slice(0,8));
+$('revision').title=base.revision;
+put('samples',D.samples+' 帧有定位记录');
+
+
+function eventPoint(e){
+  const r=e.currentTarget.getBoundingClientRect();
+  return [e.clientX-r.left,e.clientY-r.top];
+}
+mini.onclick=e=>{focusAt(world(eventPoint(e),overview),5)};
+inset.title='点选或恢复一个细格';
+inset.onclick=e=>{
+  if(original)return;
+  const id=fine(world(eventPoint(e),mag));
+  if(!group(q).some(row=>row.id===id))return;
+  if(allowed(id)||selected.has(id))record([id],!selected.has(id));
+};
+canvas.onwheel=e=>{e.preventDefault();if(!drag)zoom(Math.exp(-Math.sign(e.deltaY)*.23),eventPoint(e))};
+canvas.oncontextmenu=e=>e.preventDefault();
+function boxIds([x,y,dx,dy]) {
+  const corners=[[x,y],[x+dx,y],[x,y+dy],[x+dx,y+dy]].map(p=>world(p));
+  const bounds=(k,lo,n)=>{
+    const coords=corners.map(p=>Math.floor(p[k]/unit)-lo);
+    return [Math.max(0,Math.min(...coords)),Math.min(n-1,Math.max(...coords))];
+  };
+  const [a,b]=bounds(0,ox,nx),[d,e]=bounds(1,oy,ny),ids=[];
+  for(let i=a;i<=b;i++)for(let j=d;j<=e;j++){
+    const id=idAt(i,j);
+    if(!allowed(id))continue;
+    const [u,v]=screen(xyFor(id));
+    if((u-x)*(u-x-dx)<=0&&(v-y)*(v-y-dy)<=0)ids.push(id);
+  }
+  return ids;
+}
+function move(p){
+  const [x,y]=p,[sx,sy]=drag.start,[lx,ly]=drag.last;
+  if(Math.hypot(x-sx,y-sy)>3)drag.moved=true;
+  if(drag.tool==='view') {
+    if(drag.moved){cam.x=drag.cx-(x-sx)/cam.z;cam.y=drag.cy-(y-sy)/cam.z}
+  }else if(drag.tool==='box')box=[sx,sy,x-sx,y-sy];
+  else {
+    const n=Math.max(1,Math.ceil(Math.hypot(x-lx,y-ly)/(.4*unit*cam.z)));
+    for(let i=0;i<=n;i++){
+      const id=fine(world([lx+(x-lx)*i/n,ly+(y-ly)*i/n]));
+      if(drag.tool==='restore'?selected.has(id):allowed(id))drag.ids.add(id);
+    }
+  }
+  drag.last=p;refresh();
+}
+canvas.onpointerdown=e=>{
+  if(drag)return;
+  const p=eventPoint(e);
+  drag={start:p,last:p,tool:e.button===0?mode:'view',id:e.pointerId,ids:new Set(),cx:cam.x,cy:cam.y};
+  canvas.setPointerCapture(e.pointerId);
+  if(drag.tool==='view')canvas.style.cursor='grabbing';
+  move(p);
+};
+canvas.onpointermove=e=>{
+  if(drag&&drag.id===e.pointerId)move(eventPoint(e));
+};
+function cancel(){
+  drag=null;box=null;controls();
+}
+canvas.onpointerup=e=>{
+  if(!drag||e.pointerId!==drag.id)return;
+  const p=eventPoint(e);move(p);
+  const {tool,moved,ids}=drag;
+  if(!moved||tool!=='view')q=plan(world(p));
+  if(tool==='box'&&moved)record(boxIds(box),true);
+  if(tool==='paint'||tool==='restore')record(ids,tool==='paint');
+  cancel();
+};
+canvas.onlostpointercapture=canvas.onpointercancel=e=>{if(drag?.id===e.pointerId)cancel()};
+window.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&drag)cancel();
+  if($('shot').open||drag)return;
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){
+    e.preventDefault();$(e.shiftKey?'redo':'undo').click();
+  }
+});
+function exportObject(){
+  if(!selected.size||!$('confirm').checked||original)throw Error('请核实所选区域后再导出');
+  const cells=Array.from(selected).sort((a,b)=>a-b);
+  return {...base,confirmed_clear:true,include_structure:cells.some(i=>labels[i]&2),
+     include_drop:cells.some(i=>labels[i]&4),cells};
+}
+$('save').onclick=()=>{
+  const obj=exportObject(),a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(obj)],{type:'application/json'}));
+  a.download='AS2_底图清理_'+base.revision.slice(0,8)+'_'+Date.now()+'.json';
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+  put('note','已请求下载 '+obj.cells.length+' 格标注。再次打开可导入 JSON，导航底图未改动。');
+};
+function importObject(obj) {
+  if(!obj||Object.keys(base).some(k=>JSON.stringify(obj[k])!==JSON.stringify(base[k])))
+    throw Error('标注和当前底图版本或细格坐标不一致');
+  const rows=obj.cells;
+  if(!Array.isArray(rows)||!rows.length||rows.length>labels.length||obj.confirmed_clear!==true||
+    typeof obj.include_structure!=='boolean'||typeof obj.include_drop!=='boolean'||
+    new Set(rows).size!==rows.length||rows.some(i=>!occupied(i)||
+        (!obj.include_structure&&(labels[i]&2))||(!obj.include_drop&&(labels[i]&4))))
+    throw Error('标注中有无效格子或缺少核实信息');
+  const n=record(rows,true);
+  put('note','已合并 '+n+' 个新格子，保留当前选择。');
+}
+$('load').onclick=()=>$('file').click();
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  try {
+    if(f.size>32*1024*1024)throw Error('标注文件过大');
+    importObject(JSON.parse(await f.text()));
+  }catch(err){put('note','导入失败。'+(err instanceof SyntaxError?'需要 JSON 标注文件':err.message))}
+  e.target.value='';
+};
+resize();switchFrame(frame);
+new ResizeObserver(resize).observe(canvas);
+</script>
+</body></html>

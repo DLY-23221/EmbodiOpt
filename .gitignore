@@ -51,14 +51,6 @@ configs/*.local.*
 *.tar.gz
 AS2_reverse_*.json
 
-# Pinned transport libraries and numeric test inputs
-!/sdk/vendor/unitree_sdk2py.zip
-!/sdk/vendor/cyclonedds-0.10.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
-!/core/fixed15.npz
-!/core/pattern22.npz
-!/core/reference17.npz
-!/tests/fixtures/sdk.jpg
-
 # Private site assets and local exports
 *.safetensors
 *.ckpt
@@ -89,3 +81,13 @@ AS2_reverse_*.json
 /artifacts/
 /output/
 /config/
+
+# Pinned reference inputs and site-specific annotations
+/configs/lab_equipment92.json
+/tests/fixtures/
+/core/density65.json
+/core/echo_reference.json
+/core/echo_reference_b.json
+/core/empty68.json
+/core/ref65.json
+/core/self610.json

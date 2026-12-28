@@ -1,0 +1,1183 @@
+"""Point visits exercise the common planner and offline command verifier, without DDS."""
+import sys
+import unittest
+from copy import deepcopy
+from unittest.mock import patch
+from pathlib import Path
+
+import numpy as np
+
+root = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(root/'src'), str(root/'core'), str(root)]
+from tests_lab85 import _VisitFixture
+from tests65 import scene, door
+from as2_agent.app.drive56 import verified
+from as2_agent.navigation.nav50 import Local, rollout
+from as2_agent.navigation.lattice50 import sweep, corridor56
+from as2_agent.navigation.grid50 import M, rot
+from path6 import MID
+from as2_agent.inspection.semantic85 import StationRoute
+from as2_agent.inspection.station85 import PointVisit
+
+
+class StructuralEdges(unittest.TestCase):
+    def test_flat_lab_retires_only_reobserved_pure_drop_history(self):
+        from as2_agent.navigation.grid50 import Map
+        from as2_agent.inspection.semantic85 import WallMap
+        ground=np.array([[x,y] for x in (.45,.50,.55) for y in (-.05,0.,.05)])
+        hit=np.array([[.5,0.]])
+        empty=np.empty((0,2))
+        for case in ("flat","unknown","mixed","persistent","gap","partial","rebind","unbound","guard"):
+            model=WallMap(np.zeros((40,40),bool),np.array([-20,-20]),
+                          floor=np.full((40,40),case!="unknown"))
+            binding=object()
+            grid=Map()
+            for i in range(3):
+                if case=="rebind" and i==2:
+                    binding=object()
+                ctx=(model,np.zeros(3),binding,{})
+                if case=="unbound" or (case=="gap" and i==1):
+                    ctx=None
+                obs=hit if i==0 or case=="persistent" else empty
+                neg=np.ones(len(obs),bool)
+                if case=="mixed" and i==0:
+                    obs=np.vstack((obs,hit))
+                    neg=np.array([True,False])
+                v=grid.update(np.zeros(3),1.+.1*i,obs,ground if case!="partial" else hit,
+                              obs,guard=hit if case=="guard" else empty,
+                              floor_context=ctx,negative=neg)
+                self.assertEqual(v.occ[M+10,M],case!="flat" or i<2,(case,i))
+
+    def setUp(self):
+        from as2_agent.inspection.semantic85 import WallMap
+        wall=np.zeros((40,40),bool)
+        wall[21:38,22]=True
+        self.floor=~wall
+        self.model=WallMap(wall,np.array([-20,-20]),floor=self.floor)
+        self.point=PointVisit()
+        self.point.bind(np.zeros(3),np.zeros(3),4,100000000,np.zeros(3))
+        self.group=dict(kind42="BULK",points=700,decision="CONFIRMED",sign=1,
+                        cells=[[x,2] for x in range(3,16)]+[[10,0]],centre_mm=[500,80,400])
+        self.info=dict(registered=True,map47=dict(epoch=4),scan_ns=200000000,
+                       evidence19=dict(clusters=[self.group],range64={}))
+
+    def test_no_unregistered_unknown_unrelated_or_independent_obstacle(self):
+        for what in ("valid","no_fix","epoch","stale","pole","negative","unknown","other"):
+            with self.subTest(what=what):
+                self.setUp()
+                if what=="no_fix":self.point.origin=None
+                if what=="epoch":self.info["map47"]["epoch"]=5
+                if what=="stale":self.info["scan_ns"]=750000000
+                if what=="pole":self.group["kind42"]="POLE"
+                if what=="negative":self.group["sign"]=-1
+                if what=="unknown":self.model.floor[30,20]=False
+                if what=="other":self.group["cells"]=[[10,0]]
+                edge=self.model.edge_cells(self.point,np.zeros(3),self.info)
+                self.assertEqual(edge,{(10,0)} if what=="valid" else set())
+
+    def test_surveyed_wall_tip_review_follows_a_contiguous_return_not_a_nearby_object(self):
+        self.group["cells"]=[[x,2] for x in range(3,16)]+[[10,y] for y in range(1,-6,-1)]
+        edge=self.model.edge_cells(self.point,np.zeros(3),self.info)
+        self.assertIn((10,-4),edge)
+        self.assertNotIn((10,-5),edge)
+        self.group["cells"].remove([10,-1])
+        self.assertNotIn((10,-4),self.model.edge_cells(self.point,np.zeros(3),self.info))
+        self.group["cells"].append([10,-1])
+        self.model.floor[30,19]=False
+        self.assertNotIn((10,-4),self.model.edge_cells(self.point,np.zeros(3),self.info))
+
+    def test_registered_jamb_attached_bulk_is_nominated_only_for_ray_review(self):
+        # Most of this group is on the open leaf, not on surveyed walls.
+        self.model.jambs=np.array([[.5,.1],[.5,-.7]])
+        self.group["cells"]=[[x,2] for x in range(7,12)]+[[10,y] for y in range(1,-5,-1)]
+        def candidates():
+            return self.model.edge_cells(self.point,np.zeros(3),self.info,door_bound=True)
+        self.assertIn((10,-3),candidates())
+        self.assertNotIn((10,2),candidates())
+        self.assertNotIn((10,-3),self.model.edge_cells(self.point,np.zeros(3),self.info))
+        self.group["cells"].remove([10,0])
+        self.assertNotIn((10,-3),candidates())
+
+    def test_only_independent_same_height_rays_can_retire_a_previous_wall_extension(self):
+        from as2_agent.navigation.grid50 import Map
+        from types import SimpleNamespace
+        empty=np.empty((0,2))
+        edge=self.model.edge_cells(self.point,np.zeros(3),self.info)
+        for case in ("through","no_map","above","hit","mixed","drop","one_ring"):
+            grid=Map()
+            for i in range(1,5):
+                pts=[[500,0,0,400,1]] if i==1 else [[1100,0,0,400,1],[1050,0,0,400,1]]
+                if i>1 and case=="above":
+                    pts=[[x,y,z+200,h+200,k] for x,y,z,h,k in pts]
+                if case=="hit" and i==3:pts.append([500,0,0,400,1])
+                groups=[self.group] if i==1 else []
+                if i==1 and case in ("mixed","drop"):
+                    groups.append(dict(self.group,sign=-1 if case=="drop" else 1))
+                diag=dict(evidence19=dict(clusters=groups,range64={}),registered=True,
+                          scan_ns=i*100000000,plane=[0.,0.,-.4])
+                w=SimpleNamespace(diag=diag,points64=np.array(pts),
+                    scan64=dict(origin=np.zeros((len(pts),3)),
+                                ring=np.zeros(len(pts)) if case=="one_ring" else np.arange(len(pts))))
+                hits=np.array([[.5,0.]]) if i==1 else empty
+                scene=grid.update(np.zeros(3),i*.1,hits,empty,hits,ray_world=w,
+                                  atlas_edges=edge if case!="no_map" else set())
+                self.assertEqual(scene.occ[M+10,M],case!="through" or i<4,case)
+
+
+class SweptCells(unittest.TestCase):
+    def test_jamb_fringe_uses_original_square_only_with_complete_history_and_known_floor(self):
+        from as2_agent.inspection.semantic85 import WallMap
+        from path6 import N
+        live=scene([])
+        k=(M+13,M+4)
+        live.occ[k]=True
+        live.pose62=np.zeros(3)
+        live.current70=np.zeros_like(live.occ)
+        live.occupied63=np.zeros((N,N),bool)
+        live.warning63=np.zeros_like(live.occupied63)
+        live.scan_sources63={k:([(.664,.22,.1)],False,.9)}
+        floor=np.ones((41,41),bool)
+        def boxes(ends):
+            atlas=WallMap(np.zeros_like(floor),np.array([-20,-20]),floor=floor,door=ends)
+            return atlas.original_layer(live,np.zeros(3))
+        ends=[[.67,.4],[.67,-.4]]
+        self.assertIsNone(boxes(None))
+        self.assertIsNone(boxes([[2.,.4],[2.,-.4]]))
+        np.testing.assert_allclose(boxes(ends)[1],[[.664,.22]])
+        live.current70[k]=True
+        self.assertIsNone(boxes(ends))
+        live.current70[k]=False
+        floor[:]=False
+        self.assertIsNone(boxes(ends))
+        self.assertTrue(live.occ[k])
+
+    def test_revisit_1412_uses_full_original_boxes_and_respects_new_occupancy(self):
+        from as2_agent.inspection.semantic85 import WallMap,project_fixed
+        from as2_agent.navigation.recovery57 import yaw_path,assess
+        from path6 import N
+        v=scene([])
+        v.yaw=2.953
+        v.offset=np.array([-.0085,-.0242])
+        key=(M-9,M-2)
+        v.occ[key]=True
+        v.refresh70()
+        v.pose62=np.zeros(3)
+        v.current70=np.zeros_like(v.occ)
+        v.occupied63=np.zeros((N,N),bool)
+        v.warning63=np.zeros_like(v.occupied63)
+        boxes=[(.448,.2,-.002)]
+        v.scan_sources63={key:(boxes,False,.99)}
+        floor=np.ones((41,41),bool)
+        wall=np.zeros_like(floor)
+        wall[30,25]=True
+        fixed=np.array([[.50,.25]])
+        model=WallMap(wall,np.array([-20,-20]),floor=floor)
+        pose=np.zeros(3)
+        def view():
+            return project_fixed(model.reconcile(v,pose,{}),pose,fixed)
+        arc=yaw_path(v,.282)
+        self.assertEqual(assess(project_fixed(v,pose,fixed),arc),"COLLISION")
+        self.assertEqual(assess(view(),arc),"CLEAR")
+        for mask,k in ((v.current70,key),(v.occupied63,(MID+8,MID+4)),(v.warning63,(MID+8,MID+4))):
+            mask[k]=True
+            self.assertEqual(assess(view(),arc),"COLLISION")
+            mask[k]=False
+        v.room_mask85=v.occ.copy()
+        self.assertEqual(assess(view(),arc),"COLLISION")
+        del v.room_mask85
+        boxes.append((.418,.19,0.))
+        self.assertEqual(assess(view(),arc),"COLLISION")
+        self.assertTrue(v.occ[key])
+
+    def test_mapped_wall_uses_its_measured_extent_but_cannot_clear_a_live_obstacle(self):
+        from as2_agent.inspection.semantic85 import WallMap,project_fixed
+        from as2_agent.navigation.grid50 import D
+        fixed=np.array([[0.,.25]])
+        walls=np.zeros((31,31),bool)
+        walls[15,20]=True
+        fine=np.zeros((100,100),np.int8)
+        fine[50,63]=100                  # Actual wall starts at y=.26.
+        v=scene([])
+        pose=np.array([0.,.02,0.])
+        arc=np.array([[0.,0.,0.]])
+        self.assertEqual(sweep(project_fixed(v,pose,fixed),arc),"COLLISION")
+        def view():
+            model=WallMap(walls,np.array([-15,-15]),fine=fine,origin=np.array([-50,-50]))
+            return project_fixed(model.reconcile(v,pose,{}),pose,fixed)
+        self.assertEqual(sweep(view(),arc),"CLEAR")
+        from as2_agent.navigation.recovery57 import source_clear
+        from sweep16 import DEFAULT
+        self.assertTrue(source_clear(view(),arc,0.,DEFAULT))
+        self.assertGreater(corridor56(view(),arc),.42)
+        self.assertTrue(view().occ[M,M+round(.23/D)])   # Search raster stays conservative.
+        for value in (-1,100):
+            fine[50,61]=value
+            self.assertEqual(sweep(view(),arc),"COLLISION")
+            self.assertFalse(source_clear(view(),arc,0.,DEFAULT))
+        fine[50,61]=0
+        v.occ[M,M+4]=True
+        v.refresh70()
+        self.assertEqual(sweep(view(),arc),"COLLISION")
+        self.assertIsNone(v.atlas85)
+
+    def test_missing_or_unclassified_fixed_wall_keeps_full_extent(self):
+        from as2_agent.inspection.semantic85 import WallMap,project_fixed
+        pose=np.array([0.,.02,0.])
+        for wall in (False,True):
+            fine=np.zeros((100,100),np.int8)
+            walls=np.full((31,31),wall)
+            if not wall:
+                fine[50,63]=100
+            model=WallMap(walls,np.array([-15,-15]),fine=fine,origin=np.array([-50,-50]))
+            v=project_fixed(model.reconcile(scene([]),pose,{}),pose,np.array([[0.,.25]]))
+            self.assertEqual(sweep(v,np.array([[0.,0.,0.]])),"COLLISION")
+
+    def test_meeting_1120_all_three_checks_accept_the_same_turn(self):
+        from as2_agent.navigation.pivot61 import free
+        from as2_agent.navigation.recovery57 import assess, yaw_path
+        v = scene([])
+        v.yaw = 1.8424813374876976
+        v.hits = np.array([[-.33711964, .36281999]])
+        arc = yaw_path(v, 1.320193242520266)
+        self.assertEqual(assess(v, arc), 'CLEAR')
+        self.assertTrue(free(v.hits, arc))
+        self.assertGreaterEqual(corridor56(v, arc), .42)
+        # A different, closer return invalidates the same turn immediately.
+        v.hits = np.vstack((v.hits, [-.33711964, .31281999]))
+        self.assertEqual(assess(v, arc), 'COLLISION')
+        self.assertFalse(free(v.hits, arc))
+        self.assertLess(corridor56(v, arc), .42)
+
+    def test_grid_axis_separates_oblique_corners_but_touch_is_occupied(self):
+        from as2_agent.navigation.pivot61 import free
+        v = scene([])
+        pose = np.array([[0., 0., np.pi/4]])
+        for axis in (0, 1):
+            corner = np.array([(.4+.21)/np.sqrt(2)+.025, (.4-.21)/np.sqrt(2)])
+            if axis:
+                corner = corner[::-1]
+            v.hits = corner[None].copy()
+            self.assertEqual(sweep(v, pose), 'COLLISION')
+            self.assertLess(corridor56(v, pose), .42)
+            v.hits[0,axis] += .001
+            self.assertEqual(sweep(v, pose), 'CLEAR')
+            self.assertTrue(free(v.hits, pose, 0.))
+            self.assertFalse(free(v.hits, pose, .002))
+            self.assertGreaterEqual(corridor56(v, pose), .42)
+
+    def test_departure_omits_only_real_receding_overlap(self):
+        from as2_agent.inspection.departure85 import Departure
+        step = Departure(np.zeros(3),'FORWARD',1)
+        hits = np.array([[-.43,.1],[-.424,.1],[-.40,.237],[.40,.1]])
+        np.testing.assert_array_equal(step.receding(hits), [False,True,False,False])
+
+    def test_sampling_covers_motion_between_clear_endpoints(self):
+        from as2_agent.navigation.pivot61 import free
+        v = scene([])
+        for path, hit in (([[0.,0.,-.7],[0.,0.,.7]], [.47,0.]),
+                          ([[0.,0.,0.],[1.,0.,0.]], [.5,0.])):
+            v.hits = np.array([hit])
+            path = np.array(path)
+            for q in path:
+                self.assertEqual(sweep(v,q[None]), 'CLEAR')
+            self.assertEqual(sweep(v,path), 'COLLISION')
+            self.assertFalse(free(v.hits,path))
+            self.assertLess(corridor56(v,path), .42)
+
+    def test_straight_narrow_gap_keeps_actual_cell_area_and_width(self):
+        from as2_agent.navigation.lattice50 import dense
+        from as2_agent.navigation.recovery57 import assess
+        v = scene([])
+        path = dense(np.array([[0.,0.,0.],[.5,0.,0.]]))
+        v.hits = np.array([[.45,.217],[.45,-.217]])
+        self.assertEqual(assess(v,path,.38),'CLEAR')
+        self.assertEqual(assess(v,path,.42),'COLLISION')
+        self.assertAlmostEqual(corridor56(v,path), .384, delta=.00011)
+        v.hits[0,1] = .215
+        self.assertEqual(assess(v,path,.38),'COLLISION')
+        self.assertLess(corridor56(v,path), .38)
+
+    def test_turn_before_door_does_not_widen_straight_segment(self):
+        from as2_agent.navigation.lattice50 import dense
+        from as2_agent.navigation.recovery57 import assess
+        v = scene([])
+        path = dense(np.array([[0.,0.,-.20],[0.,0.,0.],[1.2,0.,0.]]))
+        v.hits = np.array([[.90,.217],[.90,-.217]])
+        self.assertEqual(assess(v,path,.38),'CLEAR')
+        self.assertAlmostEqual(corridor56(v,path), .384, delta=.00011)
+        self.assertEqual(assess(v,path,.42),'COLLISION')
+        v.hits = np.vstack((v.hits, [.36,-.25]))
+        self.assertEqual(assess(v,path,.38),'COLLISION')
+
+
+class AtlasWalls(unittest.TestCase):
+    def test_static_square_keeps_its_native_centre_and_angle(self):
+        from as2_agent.inspection.semantic85 import project_fixed
+        # The two rolling offsets round to opposite sides of the true edge.
+        v = scene([])
+        v.offset[0] = .015
+        v.refresh70()
+        pose = np.zeros((1,3))
+        fixed = np.array([[.45, 0.]])
+        view = project_fixed(v,[.02,0.,0.],fixed)
+        self.assertTrue(view.occ[M+8,M])
+        self.assertEqual(sweep(view,pose),'CLEAR')
+        self.assertGreaterEqual(corridor56(view,pose),.42)
+        v.offset[0] = -.009
+        v.refresh70()
+        view = project_fixed(v,[.025,0.,0.],fixed)
+        self.assertTrue(view.occ[M+9,M])
+        self.assertEqual(sweep(view,pose),'COLLISION')
+        self.assertLess(corridor56(view,pose),.42)
+        # A rotated atlas square extends further than an unrotated square.
+        view = project_fixed(v,[0.,0.,np.pi/4],np.array([[.305,.305]]))
+        self.assertEqual(sweep(view,pose),'COLLISION')
+        # An overlapping rolling return cannot be overwritten by that wall.
+        v.occ[M+8,M] = True
+        v.refresh70()
+        view = project_fixed(v,[.02,0.,0.],fixed)
+        self.assertEqual(sweep(view,pose),'COLLISION')
+
+    def test_history_requires_pure_confirmed_wall_and_clear_current_cell(self):
+        from as2_agent.navigation.grid50 import Map
+        q = np.array([[.3, .3], [.3,.35], [.3,.4], [.3,.45], [.3,.5]])
+        hits = np.vstack((q, q[2]))
+        grid = Map()
+        p = np.zeros(3)
+        grid.update(p,0.,hits,q[:0],hits,structural=np.array([1,1,1,1,0,0],bool))
+        # Rolling a cell, then seeing a pending patch and a warning must not
+        # promote them or the mixed or non-wall cells to old wall duplicates.
+        p[0] = .05
+        v = grid.update(p,.1,q[:0],q[:0],q[1:2],guard=q[3:4])
+        np.testing.assert_array_equal(np.argwhere(v.wall_history85)-M,[[5,6]])
+        v = grid.update(p,.2,q[:0],q[:0],q[:0],reset=True)
+        self.assertFalse(v.wall_history85.any())
+
+    def test_precise_recovery_cannot_lose_an_atlas_square_to_rounding(self):
+        from as2_agent.navigation.recovery57 import measured_clear, linear_exit, straight
+        from as2_agent.inspection.semantic85 import project_fixed
+        from follow17 import LIMIT
+        v = scene([])
+        v.offset[0] = -.009
+        v.refresh70()
+        view = project_fixed(v,[.026,0.,0.],np.array([[.45,0.]]))
+        self.assertFalse(measured_clear(view,[0.,.05,0.],LIMIT,travel=.1))
+        v.offset[0] = .009
+        v.refresh70()
+        view = project_fixed(v,[-.027,0.,0.],np.array([[-.65,0.]]))
+        view.rear = view.exit57 = True
+        self.assertFalse(linear_exit(view,straight(view,-.20)))
+
+    def test_fusion_needs_fresh_same_wall_and_never_moves_an_intrusion(self):
+        from as2_agent.inspection.semantic85 import WallMap
+        v = scene([])
+        v.current70 = np.zeros_like(v.occ)
+        v.wall_live85 = np.zeros_like(v.occ)
+        v.wall_history85 = np.zeros_like(v.occ)
+        v.occ[M+1:M+11,M+6] = True
+        v.occ[M+5,M+5] = True
+        v.occ[M+6,M+7] = True
+        v.wall_live85[M+1:M+11,M+6] = True
+        v.wall_live85[M+5,M+6] = False
+        v.current70[:] = v.wall_live85
+        v.current70[M+5,M+5] = True
+        v.wall_history85[M+5,M+6] = True
+        v.wall_history85[M+6,M+7] = True
+        v.refresh70()
+        structural = np.zeros_like(v.occ)
+        structural[M+1:M+11,M+6] = True
+        walls = WallMap(structural,np.array([-M,-M]))
+        for pose, status in (([0.,0.,0.],'UNVERIFIED'),([0.,.25,0.],None)):
+            diag = dict(alignment85=dict(status=status)) if status else {}
+            view = walls.reconcile(v,pose,diag)
+            np.testing.assert_array_equal(view.occ,v.occ)
+        diag = {}
+        view = walls.reconcile(v,np.zeros(3),diag)
+        self.assertEqual(diag['walls85']['duplicates'],1)
+        self.assertFalse(view.occ[M+5,M+6])
+        self.assertTrue(view.occ[M+5,M+5] and view.occ[M+6,M+7])
+        self.assertTrue(v.occ[M+5,M+6])
+        self.assertTrue(view.occ[v.current70].all())
+        v.wall_live85[:] = False
+        np.testing.assert_array_equal(walls.reconcile(v,np.zeros(3),{}).occ,v.occ)
+
+
+class StationWidths(_VisitFixture, unittest.TestCase):
+    def registration_run(self, offset, *, overlap=True):
+        from tests57 import scanframe
+        from as2_agent.localization import lidar86
+        from depth43 import ROT, TL
+        fix = self.point_mode([3.,0.,0.])
+        for _ in range(14):
+            self.point_tick()
+        rng = np.random.default_rng(61)
+        xyz = rng.uniform([1.1,-3.,.25],[6.,3.,2.15],(1400,3))
+        raw = (xyz-TL) @ ROT["CAD_Z90"]
+        mapped = xyz + [0.,offset,0.]
+        fix.reference = (None,None,None,None,dict(zones={'MEETING':dict(polygon=[])}))
+        fix.index = lidar86.Index([mapped,mapped])
+        walls = np.zeros((141,121),bool)
+        walls[55:70,48 if overlap else 105] = True
+        path = StationRoute([[0.,0.],[3.,0.]],np.ones(walls.shape),
+                            np.array([-50,-60]),occupied=walls)
+        self.m.route = path
+        def measured(*args):
+            r,g=scanframe(*args)
+            g.floor[:,:MID-13]=False
+            return r,g
+        statuses = []
+        with patch('tests_lab85.scanframe',side_effect=measured):
+            for _ in range(12):
+                p=self.tick(False,raw=raw)
+                self.m.pool.submit(lambda:None).result(timeout=2)
+                statuses.append(self.r["seek57"].get("alignment85",{}).get("status"))
+                self.assertTrue(p['valid'],p['why'])
+        self.assertEqual(fix.register.call_count,1)
+        np.testing.assert_allclose(self.m.goal_pose,[3.,0.,0.])
+        self.assertEqual(len(path.fixed),15)
+        return statuses
+
+    def test_consistent_independent_scans_correct_a_small_map_offset(self):
+        statuses=self.registration_run(.098)
+        self.assertIn('APPLIED',statuses)
+        self.assertGreater(statuses.index('APPLIED'),1)
+        self.assertAlmostEqual(self.m.last_pose[1],.098,delta=.01)
+        self.assertAlmostEqual(self.m.point_visit.destination[1],-.098,delta=.015)
+
+    def test_floor_alone_cannot_shift_the_map(self):
+        statuses=self.registration_run(0.)
+        self.assertNotIn('APPLIED',statuses)
+        self.assertIn('UNCHANGED',statuses)
+        np.testing.assert_allclose(self.m.last_pose,np.zeros(3))
+
+    def test_inconsistent_local_scan_cannot_move_a_station(self):
+        statuses=self.registration_run(-.10)
+        self.assertNotIn('APPLIED',statuses)
+        np.testing.assert_allclose(self.m.last_pose,np.zeros(3))
+
+    def test_correct_route_before_walls_overlap_floor(self):
+        statuses=self.registration_run(.082,overlap=False)
+        self.assertIn('APPLIED',statuses)
+        self.assertAlmostEqual(self.m.last_pose[1],.082,delta=.01)
+
+    def test_slide_on_a_single_wall_preserves_odometry_along_the_wall(self):
+        from as2_agent.inspection.route_review85 import constrain_axis
+        from types import SimpleNamespace
+        index=SimpleNamespace(height_ok=lambda points,pose,info:info.update(support=.99) or True)
+        for deg in (0.,45.,90.):
+            along,across=rot(np.deg2rad(deg)).T
+            seed=np.array([2.,.7,.1])
+            raw=seed+np.r_[.09*along+.03*across,.005]
+            info=dict(weak_axes_deg=[deg],support=.99,shift_margin=.012)
+            fit=constrain_axis(index,None,seed,raw,info)
+            np.testing.assert_allclose(fit-seed,np.r_[.03*across,.005],atol=1e-7)
+            info['weak_axes_deg']=[0.,90.]
+            self.assertIsNone(constrain_axis(index,None,seed,raw,info))
+
+    def test_larger_perpendicular_shift_still_needs_structural_confirmation(self):
+        from as2_agent.inspection.route_review85 import register
+        from types import SimpleNamespace
+        from scipy.spatial import cKDTree
+        from depth43 import ROT,TL
+        cloud=np.random.default_rng(24).uniform([1.,-3.,.25],[6.,3.,2.15],(1400,3))
+        raw=(cloud-TL)@ROT["CAD_Z90"]
+        q=np.array([.06,.08,0.])
+        idx=SimpleNamespace(tree=cKDTree(cloud+[0.,.08,0.]),
+                            refine_3d=lambda points,seed:q,
+                            height_ok=lambda points,pose,info:info.update(support=.98) or True)
+        fix=SimpleNamespace(index=idx,route_tree=object(),start_issue=lambda pose:None,
+                            reference=(None,None,None,None,dict(zones={'MEETING':dict(polygon=[])})))
+        def weak(tree,points,fit,info):
+            info.update(weak_axes_deg=[0.],shift_margin=.02)
+            return False
+        with patch("as2_agent.mapping.survey87.ViewHistory.distinct",weak),patch("as2_agent.inspection.route_review85.compare_structure") as review:
+            review.return_value=False
+            self.assertIsNone(register(fix,raw,np.zeros(3))[0])
+            review.return_value=True
+            pose,diag=register(fix,raw,np.zeros(3))
+            np.testing.assert_allclose(pose,[0.,.08,0.])
+            self.assertEqual(diag["held_axis_deg"],0.)
+
+    def approach_door(self, yaw=0., width=.45, *, overlay_only=False):
+        self.point_mode([2.65,0.,0.])
+        view = scene(door(width), (0.,0.,yaw))
+        def geometry(live, odom):
+            if overlay_only:
+                live = deepcopy(live)
+            live.occ = view.occ.copy()
+            live.known[:] = True
+            live.offset = np.array([0.,0. if yaw else .02])
+            live.yaw = yaw
+            live.refresh70()
+            return live
+        self.m.point_visit.planning_scene = geometry
+        for _ in range(16):
+            packet = self.point_tick()
+        return packet
+
+    def test_station_straight_verifies_the_whole_door(self):
+        p = self.approach_door()
+        self.assertTrue(p['valid'], (p['why'],self.r['nav50'].get('result')))
+        self.assertEqual(p['cmd'][1:], [0.,0.])
+        self.assertLessEqual(p['cmd'][0], .12)
+        self.assertEqual(p['proof57'].get('envelope68'), .38)
+        self.assertLess(p['proof57']['width'], .42)
+        for key, value in [('width',.3799), ('opening68',.35), ('envelope68',.35)]:
+            bad = deepcopy(p)
+            bad['proof57'][key] = value
+            self.assertFalse(verified(bad, auto_search=True))
+
+    def test_station_curved_door_needs_matching_curvature(self):
+        p = self.approach_door(.25)
+        self.assertTrue(p['valid'], (p['why'],self.r['nav50'].get('result')))
+        self.assertLess(p['cmd'][2],0.)
+        self.assertEqual(p['proof57'].get('envelope68'), .38)
+        self.assertTrue(verified(p,auto_search=True))
+        p['proof57'].pop('curvature68')
+        self.assertFalse(verified(p,auto_search=True))
+
+    def test_35cm_opening_cannot_authorize_motion(self):
+        p = self.approach_door(width=.4)
+        self.assertNotIn('envelope68',p.get('proof57',{}))
+
+    def test_atlas_alone_cannot_authorize_narrow_motion(self):
+        p = self.approach_door(overlay_only=True)
+        self.assertNotIn('envelope68',p.get('proof57',{}))
+
+    def test_room_to_step_away_before_overlap(self):
+        self.point_mode([2.5,0.,0.])
+        h, step = self.point_actuator()
+        def flank(row, world):
+            h.recovery_scan(row,world)
+            cells = [[i, 6] for i in range(-6,18)]
+            world.occupied[tuple((np.asarray(cells)+MID).T)] = True
+            world.diag['evidence19'].update(confirmed=cells,clusters=[dict(
+                decision='CONFIRMED',points=1200,count=10,cells=cells,
+                centre_mm=[300,300,310],kind42='BULK',sign=1)])
+        for _ in range(26):
+            p = step([1.,.95],configure=flank)
+            if h.guard.last[1]:
+                break
+        self.assertLess(h.guard.last[1],0.,self.m.phase)
+        self.assertEqual(p['proof57']['strip']['sign'],-1)
+        def missing(row, world):
+            flank(row, world)
+            row['strips57']['right']['raw_ok58'] = False
+        step([1.,.95],configure=missing)
+        self.assertFalse(any(h.guard.last))
+
+
+class DoorObservation(unittest.TestCase):
+    # Travel parallel to a wall, then look left. The surveyed opening is
+    # centred at x=.5, the oncoming lidar sees it at x=.1.
+    door=[[.1,1.05],[.9,1.05]]
+    goal=[.59,0.,np.pi/2]
+
+    def test_retarget_cannot_undo_the_earlier_camera_stop(self):
+        from as2_agent.inspection.doorway85 import DoorView
+        from as2_agent.inspection.lab85 import station_arrival
+        stop=[.05,0.,np.pi/2]
+        lock=dict(along_m=0.,depth_m=.05,width_m=.8,frames=3)
+        for ends in (self.door,self.door[::-1]):
+            view=DoorView(ends,stop,source_pose=self.goal)
+            self.assertTrue(view.restore(lock))
+            np.testing.assert_allclose(view.target,stop)
+            heading=view.heading(stop)
+            self.assertLess(heading,stop[2])
+            frames=[dict(station="MEETING-C",pose=[*stop[:2],heading],sensor_time=i,
+                         captured_at="today",jpeg=b"jpg",image=np.zeros((48,64,3),np.uint8))
+                    for i in (1,2,3)]
+            info=dict(station="MEETING-C",outcome="OBSERVED",samples=3,door85=lock,
+                      station_entry_m=.1)
+            self.assertIsNotNone(station_arrival(frames,info,stop,"MEETING-C",
+                                                door=ends,source_pose=self.goal))
+            for frame in frames:
+                frame["pose"]=self.goal
+            self.assertIsNone(station_arrival(frames,info,stop,"MEETING-C",
+                                             door=ends,source_pose=self.goal))
+        # Jambs observed before the new waypoint can still bring it closer.
+        view=DoorView(self.door,stop,source_pose=self.goal)
+        self.assertTrue(view.restore(dict(lock,along_m=-.53)))
+        self.assertAlmostEqual(view.target[0],-.03)
+
+    def scan(self, x, *, floor=True, right=True, closed=False):
+        from path6 import N
+        v=scene([])
+        v.observed63=np.zeros((N,N),bool)
+        v.occupied63=np.zeros_like(v.observed63)
+        v.warning63=np.zeros_like(v.observed63)
+        if floor:
+            v.observed63[MID+round((.1-x)/.05)-3:MID+round((.1-x)/.05)+4,MID+22:MID+31]=True
+        for i in range(-23,28):
+            if i<=-6 or (i>=10 and right) or closed:
+                j=i-round(x/.05)
+                v.occ[M+j,M+16]=True
+                v.occupied63[MID+j,MID+16]=True
+        v.refresh70()
+        return v
+
+    def test_observed_jambs_move_only_the_visit_endpoint(self):
+        from as2_agent.inspection.doorway85 import DoorView
+        view=DoorView(self.door,self.goal)
+        for i,x in enumerate([-.4,-.35,-.30,-.25,-.20]):
+            view.observe(self.scan(x),[x,0.,0.],(i+1)*100_000_000)
+            if i<2:
+                self.assertIsNone(view.lock)
+        self.assertIsNotNone(view.lock)
+        np.testing.assert_allclose(view.target,[.1,0.,np.pi/2],atol=.03)
+        self.assertAlmostEqual(self.goal[0],.59)
+        self.assertAlmostEqual(view.heading([.1,0.,0.]),np.pi/2,delta=.03)
+        self.assertGreater(view.heading([.26,0.,0.]),np.pi/2+.1)
+
+    def test_closed_door_single_edge_or_missing_floor_cannot_retarget(self):
+        from as2_agent.inspection.doorway85 import DoorView
+        for options in (dict(floor=False),dict(right=False),dict(closed=True)):
+            view=DoorView(self.door,self.goal)
+            for i,x in enumerate([-.4,-.35,-.30,-.25,-.20]):
+                view.observe(self.scan(x,**options),[x,0.,0.],(i+1)*100_000_000)
+            self.assertIsNone(view.lock)
+
+    def test_interrupted_door_observations_need_fresh_confirmation(self):
+        from as2_agent.inspection.doorway85 import DoorView
+        view=DoorView(self.door,self.goal)
+        for i,closed in enumerate((False,False,True,False,False)):
+            self.assertFalse(view.observe(self.scan(-.2,closed=closed),[-.2,0.,0.],i*100_000_000))
+        self.assertFalse(view.observe(self.scan(-.2),[-.2,0.,0.],400_000_000))
+        self.assertTrue(view.observe(self.scan(-.2),[-.2,0.,0.],500_000_000))
+
+    def test_report_rechecks_measured_door_not_old_wall_or_unbounded_offset(self):
+        from as2_agent.inspection.lab85 import station_arrival
+        lock=dict(along_m=-.4,depth_m=.25,width_m=.8,frames=3)
+        info=dict(station="MEETING-C",outcome="OBSERVED",samples=3,door85=lock,
+                  station_entry_m=.1)
+        frames=[dict(station="MEETING-C",pose=[.1,0.,np.pi/2],sensor_time=i,
+                     captured_at="today",jpeg=b"jpg",image=np.zeros((48,64,3),np.uint8))
+                for i in (1,2,3)]
+        def check():
+            return station_arrival(frames,info,self.goal,"MEETING-C",door=self.door)
+        self.assertIsNotNone(check())
+        lock["along_m"]=-.9
+        self.assertIsNone(check())
+        lock["along_m"]=-.4
+        frames[-1]["pose"]=self.goal
+        self.assertIsNone(check())
+
+
+class FaceStation(_VisitFixture, unittest.TestCase):
+    # Clear when stationary, but a left turn swings the nose into this cell.
+    corner = [.40,.25]
+
+    def test_turns_to_visible_meeting_door_before_old_stop(self):
+        from as2_agent.inspection.doorway85 import DoorView
+        self.m.label="MEETING-C"
+        fix=self.point_mode(DoorObservation.goal)
+        fix.clear_pose=lambda p:True
+        view=self.m.door_view=DoorView(DoorObservation.door,DoorObservation.goal)
+        view.candidate=lambda s,p:np.array([-.4,.25,.8])
+        h,step=self.point_actuator()
+        for _ in range(150):
+            step()
+            if self.m.outcome:
+                break
+        self.assertEqual(self.m.outcome,"OBSERVED")
+        self.assertLess(h.xy[0],.15)
+        self.assertAlmostEqual(h.yaw,view.heading(h.xy),delta=.061)
+        self.assertAlmostEqual(self.m.result()["door85"]["along_m"],-.4)
+        np.testing.assert_allclose(self.m.point_visit.destination,[.1,0.],atol=.001)
+
+    def test_checked_turn_escape_can_leave_photo_radius_and_replan(self):
+        self.m.label="MEETING-C"
+        self.point_mode([.29,0.,1.3])
+        self.m.turn_recovery.fixed=np.empty((0,2))
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(60):
+            step(self.corner)
+            if self.m.planner.called:
+                break
+        self.assertAlmostEqual(h.xy[0],-.20,delta=.015)
+        self.assertTrue(self.m.planner.called)
+        self.assertAlmostEqual(self.m.planner.call_args.args[0][0],h.xy[0],delta=.015)
+        self.assertFalse(self.m.samples)
+
+    def test_shorter_reverse_reaches_a_clear_pivot_between_two_corners(self):
+        self.m.label="MEETING-C"
+        self.point_mode([.15,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[-.50,-.30]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        lengths=[]
+        for _ in range(165):
+            step([.35,.25])
+            if h.guard.last[0]<0:
+                self.assertAlmostEqual(h.guard.reverse_limit_m,.10)
+            status=h.row["seek57"].get("turn_recovery85",{})
+            if "distance_m" in status:
+                lengths.append(status["distance_m"])
+            if self.m.outcome:
+                break
+        self.assertEqual(len(lengths),1)
+        self.assertAlmostEqual(lengths[0],.10)
+        self.assertAlmostEqual(h.xy[0],-.10,delta=.012)
+        self.assertEqual(self.m.outcome,"OBSERVED")
+
+    def test_first_step_does_not_need_to_free_the_whole_turn(self):
+        self.m.label="MEETING-C"
+        self.point_mode([0.,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[.20,.25]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        legs=set()
+        for _ in range(170):
+            p=step([.20,.25])
+            if h.guard.last[0]<0:
+                legs.add(p["proof57"]["leg_seq"])
+            if self.m.outcome:
+                break
+        self.assertEqual(len(legs),2)
+        self.assertEqual(self.m.outcome,"OBSERVED")
+
+    def test_second_step_requires_another_rear_check(self):
+        self.m.label="MEETING-C"
+        self.point_mode([0.,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[.20,.25]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(50):
+            step([.20,.25])
+            if self.m.phase=="STATION_REPLAN":
+                break
+        self.assertAlmostEqual(h.xy[0],-.20,delta=.012)
+        self.m.turn_recovery.fixed=np.array([[.20,.25],[-.85,0.]])
+        for _ in range(15):
+            self.assertFalse(step([.20,.25])["valid"])
+        self.assertEqual(h.row["seek57"]["turn_recovery85"]["checks"]["BACKUP"],"MAP_OCCUPIED")
+
+    def test_no_future_pivot_needed_to_escape_a_front_obstruction(self):
+        from as2_agent.inspection.semantic85 import project_fixed
+        from as2_agent.inspection.turn_recovery85 import TurnRecovery
+        self.m.label="MEETING-C"
+        self.point_mode([.15,0.,1.3])
+        # The flanking wall extends beyond two retreat lengths. It catches
+        # the nose on a left turn but leaves the straight rear strip clear.
+        wall=np.array([[i*.05,.30] for i in range(-10,6)])
+        self.m.turn_recovery.fixed=wall
+        v=project_fixed(scene([]),np.zeros(3),wall)
+        for cm in range(0,41):
+            self.assertEqual(TurnRecovery.preview(v,"BACKUP",cm/100,1.3,np.zeros(3),
+                             np.array([.15,0.]),.4,allow_exit=True),"TURN_STILL_BLOCKED")
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(45):
+            step([.20,.30])
+            if self.m.phase=="STATION_REPLAN":
+                break
+        self.assertAlmostEqual(h.xy[0],-.20,delta=.012)
+        self.assertEqual(self.m.phase,"STATION_REPLAN")
+        self.assertFalse(self.m.samples)
+
+    def test_reverse_strip_uses_native_atlas_centres(self):
+        self.point_mode([.15,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[-.754,-.258],[-.731,-.302]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(30):
+            step(self.corner)
+            if h.guard.last[0]<0:
+                break
+        self.assertLess(h.guard.last[0],0.,h.row["seek57"])
+
+    def test_transient_brake_does_not_spend_the_retreat(self):
+        self.m.label="MEETING-C"
+        self.point_mode([.15,0.,1.3])
+        self.m.turn_recovery.fixed=np.empty((0,2))
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        corner=[.35,.25]  # The turn is still obstructed after the first few cm.
+        for _ in range(25):
+            step(corner)
+            if h.xy[0]<-.02:
+                break
+        self.assertLess(h.xy[0],-.02)
+        def brake(row,world):
+            h.recovery_scan(row,world)
+            world.twist=row["path"]["twist"]=[0.,0.,.8]
+        self.assertFalse(step(corner,configure=brake)["valid"])
+        self.assertEqual(h.row["seek57"]["turn_recovery85"]["mode"],"BACKUP_BRAKE")
+        self.assertFalse(any(h.guard.last))
+        for _ in range(45):
+            step(corner)
+            if self.m.phase=="STATION_REPLAN":
+                break
+        self.assertAlmostEqual(h.xy[0],-.2,delta=.015)
+
+    def test_braked_retreat_is_not_resumed_after_a_station_face_turn(self):
+        self.m.label="MEETING-C"
+        self.point_mode([.15,0.,1.3])
+        self.m.turn_recovery.fixed=np.empty((0,2))
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        corner=[.35,.25]
+        for _ in range(25):
+            step(corner)
+            if h.xy[0]<-.02:
+                break
+        def brake(row,world):
+            h.recovery_scan(row,world)
+            world.twist=row["path"]["twist"]=[0.,0.,.8]
+        step(corner,configure=brake)
+        self.assertIsNotNone(self.m.turn_recovery.retreat)
+        stopped=h.row["seek57"]["turn_recovery85"]
+        self.assertEqual(stopped["brake63"]["cause"],"YAW")
+        self.assertLess(stopped["origin_seq"],h.row["seq"])
+        # A rejected turn is still a pause in the original reverse leg.
+        with patch("as2_agent.inspection.station85.mission_clear",return_value=False):
+            for _ in range(4):
+                step()
+        self.assertEqual(h.yaw,0.)
+        self.assertIsNotNone(self.m.turn_recovery.retreat)
+        for _ in range(20):
+            step()
+            if h.yaw>.14:
+                break
+        self.assertGreater(h.yaw,.1)
+        self.assertIsNone(self.m.turn_recovery.retreat)
+        for _ in range(20):
+            step(corner)
+            checks=h.row["seek57"].get("turn_recovery85",{}).get("checks",{})
+            self.assertNotEqual(checks.get("BACKUP"),"BACKUP_DEVIATION")
+            if h.guard.last[0]<0:
+                break
+        self.assertLess(h.guard.last[0],0.)
+        self.assertGreater(h.row["seek57"]["turn_recovery85"]["origin_seq"],stopped["origin_seq"])
+
+    def test_recheck_interrupted_retreat_only_to_original_endpoint(self):
+        self.point_mode([.15,0.,1.3])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        corner=[.35,.25]
+        for _ in range(35):
+            step(corner)
+            if h.xy[0]<-.02:
+                break
+        self.assertLess(h.xy[0],-.02)
+        # A new atlas obstacle must stop the current leg. Its later absence
+        # requires a fresh check, including distance moved while stopping.
+        self.m.turn_recovery.fixed=np.array([[-.60,-.12]])
+        for _ in range(7):
+            self.assertFalse(step(corner)["valid"])
+            self.assertFalse(any(h.guard.last))
+        self.m.turn_recovery.fixed=None
+        for _ in range(140):
+            step(corner)
+            if h.guard.last[0]<0:
+                self.assertLess(h.guard.reverse_limit_m,.18)
+            if self.m.outcome:
+                break
+        self.assertAlmostEqual(h.xy[0],-.20,delta=.015)
+        self.assertEqual(self.m.outcome,'OBSERVED')
+
+    def test_step_right_then_turn_at_the_observation_point(self):
+        self.m.label='MEETING-C'
+        self.point_mode([0.,0.,1.3])
+        h,step=self.point_actuator()
+        commands=[]
+        for _ in range(150):
+            step([.40,.30])
+            commands.append(tuple(h.guard.last))
+            if self.m.outcome:
+                break
+        self.assertTrue(any(cmd[1]<0 for cmd in commands), self.m.phase)
+        self.assertAlmostEqual(h.xy[1],-.08,delta=.012)
+        self.assertTrue(all(cmd[0]==0 for cmd in commands))
+        self.assertTrue(any(cmd[2]>0 for cmd in commands))
+        self.assertEqual(self.m.outcome,'OBSERVED')
+        self.assertEqual(len(self.m.samples),3)
+        np.testing.assert_allclose(self.m.point_visit.destination,[0.,0.])
+
+    def test_turn_rechecks_live_geometry_after_a_step(self):
+        self.m.label='ROBOT-C'
+        self.point_mode([0.,0.,1.3])
+        h,step=self.point_actuator()
+        legs=[]
+        for _ in range(185):
+            p=step(self.corner)
+            if any(h.guard.last[:2]):
+                leg=(p['action57'],p['proof57']['leg_seq'])
+                if not legs or leg!=legs[-1]:
+                    legs.append(leg)
+            if self.m.outcome:
+                break
+        self.assertEqual([k for k,_ in legs],['SIDESTEP','BACKUP'])
+        self.assertEqual(self.m.outcome,'OBSERVED')
+
+    def test_missing_side_evidence_uses_one_checked_reverse_then_faces_home(self):
+        self.m.label='HOME'
+        self.point_mode([.15,0.,1.3])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        legs=set()
+        for _ in range(146):
+            p=step(self.corner)
+            if h.guard.last[0]<0:
+                legs.add(p['proof57']['leg_seq'])
+            if self.m.outcome:
+                break
+        self.assertEqual(len(legs),1,self.m.phase)
+        self.assertAlmostEqual(h.xy[0],-.20,delta=.012)
+        self.assertEqual(self.m.outcome,'RETURNED')
+        self.assertFalse(self.m.samples)
+
+    def test_no_recovery_through_atlas_or_unverified_side(self):
+        self.point_mode([.15,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[-.58,-.20]])
+        h,step=self.point_actuator()
+        def unseen(row, world):
+            h.recovery_scan(row,world)
+            row['strips57']['right']['raw_ok58']=False
+        for _ in range(24):
+            self.assertFalse(step(self.corner,configure=unseen)['valid'])
+        checks=h.row['seek57']['turn_recovery85']['checks']
+        self.assertEqual(checks['BACKUP'],'MAP_OCCUPIED')
+        self.assertEqual(checks['RIGHT'],'SIDE_SCAN')
+        self.assertIsNone(self.m.outcome)
+        self.assertEqual(self.m.phase,'TURN_BLOCKED')
+        self.assertFalse(any(h.guard.last))
+
+    def test_escape_never_chases_a_point_outside_the_station(self):
+        self.point_mode([.29,0.,1.3])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(22):
+            self.assertFalse(step(self.corner)['valid'])
+        self.assertEqual(h.row['seek57']['turn_recovery85']['checks']['BACKUP'],'OUTSIDE_STATION')
+        self.assertFalse(any(h.guard.last))
+
+    def test_free_rear_strip_is_not_a_reason_to_reverse_if_turn_stays_blocked(self):
+        self.point_mode([.15,0.,1.3])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(20):
+            self.assertFalse(step([.05,.30])['valid'])
+        self.assertEqual(h.row['seek57']['turn_recovery85']['checks']['BACKUP'],'TURN_STILL_BLOCKED')
+        self.assertIsNone(self.m.route80.local.back)
+
+    def test_turn_failure_shows_independent_reasons_for_side_and_rear(self):
+        from as2_agent.navigation.field56 import cue
+        row=dict(follow6=dict(why='TURN_BLOCKED'),mission78=dict(kind='station',target='MEETING-C'),
+                 seek57=dict(phase='TURN_BLOCKED',turn_recovery85=dict(checks=dict(
+                     LEFT='SIDE_SCAN',RIGHT='SIDE_SCAN',BACKUP='MAP_OCCUPIED'))))
+        _,msg=cue(row,{})
+        self.assertIn('侧方',msg)
+        self.assertIn('后方',msg)
+        self.assertIn('占用',msg)
+
+    def test_new_obstacle_interrupts_step_even_after_validation(self):
+        self.point_mode([.15,0.,1.3])
+        h,step=self.point_actuator()
+        h.guard.reverse57=False
+        for _ in range(30):
+            step(self.corner)
+            if h.guard.last[1]:
+                break
+        self.assertLess(h.guard.last[1],0.)
+        def occupied(row,world):
+            h.recovery_scan(row,world)
+            row['strips57']['right']['raw_ok58']=False
+        self.assertFalse(step(self.corner,configure=occupied)['valid'])
+        self.assertFalse(any(h.guard.last))
+        self.assertIsNone(self.m.route80.side.anchor)
+
+    def test_post_step_turn_uses_actual_pose_on_both_maps(self):
+        self.point_mode([.15,0.,1.3])
+        h,step=self.point_actuator()
+        h.guard.reverse57=False
+        for _ in range(42):
+            step([.40,.30])
+            if self.m.phase=='STATION_REPLAN':
+                break
+        self.assertEqual(self.m.phase,'STATION_REPLAN')
+        # The predicted turn was free, but a projected obstacle now conflicts.
+        self.m.turn_recovery.fixed=np.array([[.40,.17]])
+        for _ in range(10):
+            self.assertFalse(step([.40,.30])['valid'])
+        self.assertEqual(self.m.phase,'TURN_BLOCKED')
+        self.assertIsNone(self.m.outcome)
+
+    def test_side_scan_reports_height_outliers_separately_from_missing_data(self):
+        from as2_agent.navigation.recovery57 import observe
+        from types import SimpleNamespace
+        raw=np.array([[0.,.30,-.40],[0.,.31,-.32],[.1,.31,np.nan]])
+        world=SimpleNamespace(diag=dict(scan_ns=234,plane=[0.,0.,-.40]))
+        strips=observe(world,raw,defer_rear=True,defer_front=True,sides=True)
+        self.assertFalse(strips['left']['raw_ok58'])
+        self.assertEqual(strips['left']['height_outliers'],1)
+        self.assertEqual(strips['left']['invalid_points'],1)
+        self.assertAlmostEqual(strips['left']['max_abs_height_m'],.08)
+        self.assertEqual(strips['right']['points'],0)
+        self.assertFalse(strips['right']['raw_ok58'])
+        self.assertIsNone(strips['right']['max_abs_height_m'])
+
+
+class Space(unittest.TestCase):
+    def test_short_waypoint_can_preview_only_a_clear_bend(self):
+        for blocked in (False, True):
+            view = scene([(1.28,.30,1.5,.30)] + ([(.9,-.8,1.1,.05)] if blocked else []))
+            pt = PointVisit()
+            odom = np.array([.1,-.1,np.pi/2])
+            pt.bind(np.zeros(3),odom,1,1,[2.5,0.,0.])
+            pt.rolling = {}
+            pt.guide_mode = "LIVE_DETOUR"
+            pt.remaining = [[0.,0.],[.23,-.06],[1.35,-.13],[2.5,0.]]
+            pt.target = pt.to_odom(np.array(pt.remaining[1]))
+            pt.range_m = np.linalg.norm(pt.target-odom[:2])
+            pt.preview_bend(view,odom,np.array([.16,0.]))
+            if blocked:
+                self.assertLess(pt.range_m,.25)
+            else:
+                self.assertGreater(pt.range_m,1.)
+                self.assertGreater(pt.target[0],odom[0])
+                self.assertGreater(pt.target[1],odom[1]+1.)
+            np.testing.assert_allclose(pt.destination,[.1,2.4])
+
+    def test_no_cost_shortcut_keeps_first_clear_segment_of_live_path(self):
+        from as2_agent.inspection.rolling85 import shortcut
+        xy = np.array([[0.,0.],[.075,-.02],[.145,-.02],[.215,-.02]])
+        room = np.full((41,41),.30)
+        cost = np.full_like(room,5.)
+        cost[11,19:22] = 7.
+        cost[13,19:22] = 8.
+        # Interior cells off the grid centre line make the chord costlier.
+        cost[12,20] = 12.
+        self.assertEqual(shortcut(xy,room,cost,np.array([-10,-20]),2.7),2)
+        room[12,20] = .15
+        self.assertIsNone(shortcut(xy,room,cost,np.array([-10,-20]),2.7))
+
+    def test_only_new_confirmed_returns_can_renew_a_blocked_approach(self):
+        from path6 import N
+        start = np.zeros(3)
+        goal = [3.,0.,0.]
+        path = StationRoute([[0.,0.],goal[:2]],np.ones((141,121)),np.array([-50,-60]))
+        visit = PointVisit()
+        visit.bind(start,start,1,1,goal)
+        seen = scene([])
+        seen.occupied63 = np.zeros((N,N),bool)
+        seen.occupied63[MID+18,MID-18:MID+3] = True
+        visit.remember_retreat(path,start,scene=seen,now=1.)
+        # Same wall seen from 10 cm farther away.
+        seen.occupied63 = np.roll(seen.occupied63,2,axis=0)
+        back=np.array([-.1,0.,0.])
+        visit.guide(path,back,back,scene=seen,now=14.)
+        visit.guide(path,start,start,scene=scene([]),now=19.)
+        self.assertGreater(visit.target[1],.3)
+        seen.occupied63 = np.roll(seen.occupied63,30,axis=1)
+        visit.guide(path,start,start,scene=seen,now=24.)
+        visit.guide(path,start,start,scene=scene([]),now=31.)
+        np.testing.assert_allclose(visit.target,[2.7,0.])
+
+    def test_first_scan_of_retreat_is_retained_when_the_wall_leaves_view(self):
+        from path6 import N
+        visit=PointVisit()
+        visit.bind(np.zeros(3),np.zeros(3),1,1,[3.,0.,0.])
+        view=scene([])
+        view.occupied63=np.zeros((N,N),bool)
+        view.occupied63[MID+16,MID]=True
+        visit.begin_retreat(view,np.zeros(3),67)
+        view.occupied63[:]=False
+        visit.remember_retreat(None,[-.2,0.,0.],scene=view,now=2.,leg=67)
+        np.testing.assert_allclose(visit.avoided,[[.8,0.]])
+        visit.bind(np.zeros(3),np.zeros(3),2,2,[3.,0.,0.])
+        self.assertFalse(len(visit.avoided))
+
+    def test_shortcut_does_not_shave_a_corner_for_a_few_centimetres(self):
+        from as2_agent.inspection.rolling85 import shortcut
+        # A shallow bend around the corner costs only 2 cm more.
+        path = np.array([[0.,0.],[.5,.1],[1.,0.]])
+        room = np.ones((41,41))
+        room[20,20] = .30
+        pick = shortcut(path,room,np.ones_like(room),np.array([-10,-20]),2.7)
+        self.assertEqual(pick,1)
+
+    def test_door_link_checks_its_whole_width_with_observed_jambs(self):
+        from as2_agent.inspection.rolling85 import GoalGrid
+        # The atlas has one already swept, axial door link. Floor on
+        # either side is disconnected in the ordinary clearance grid.
+        dist = np.ones((101,101))
+        dist[50,:] = .25
+        line = [(i,50) for i in range(35,66)]
+        graph = GoalGrid(dist,np.array([-30,-50]),{
+            line[0]:{line[-1]:line}, line[-1]:{line[0]:line[::-1]}})
+        view = scene(door(.5))
+        self.assertIsNotNone(graph.solve(np.zeros(3),np.array([2.,0.]),view))
+        view.occ[M+20,M+4] = True
+        self.assertIsNone(graph.solve(np.zeros(3),np.array([2.,0.]),view))
+
+    def test_link_uses_each_obstacle_grids_actual_orientation(self):
+        from as2_agent.inspection.rolling85 import GoalGrid
+        line = np.array([[0,0],[30,0]])
+        graph = GoalGrid(np.ones((42,42)),np.zeros(2,int),{})
+        hits = np.array([[.75,.22]])
+        # A 5 cm square clears the side by 5 mm until rotated 45 degrees.
+        self.assertTrue(graph.clear_link(line,[(hits,0.)]))
+        self.assertFalse(graph.clear_link(line,[(hits,np.pi/4)]))
+        self.assertFalse(graph.clear_link(line,[(hits,0.),(hits,np.pi/4)]))
+        self.assertFalse(graph.clear_link(line,[(np.array([[1.92,0.]]),0.)]))
+        self.assertTrue(graph.clear_link(line,[(np.array([[1.93,0.]]),0.)]))
+
+    def test_failed_passage_outlives_disappearing_returns_without_writing_the_map(self):
+        from path6 import N
+        start = np.zeros(3)
+        goal = [3.,0.,0.]
+        path = StationRoute([[0.,0.],goal[:2]],np.ones((141,121)),np.array([-50,-60]))
+        visit = PointVisit()
+        visit.bind(start,start,1,1,goal)
+        seen = scene([])
+        seen.occupied63 = np.zeros((N,N),bool)
+        seen.occupied63[MID+18,MID-18:MID+3] = True
+        visit.remember_retreat(path,start,scene=seen,now=1.)
+        fresh = scene([])
+        visit.guide(path,start,start,scene=fresh,now=6.)
+        self.assertGreater(visit.target[1],.3)
+        self.assertTrue(np.all(path.distance==1.))
+        visit.guide(path,start,start,scene=fresh,now=30.)
+        np.testing.assert_allclose(visit.target,[2.7,0.])
+
+    def test_disappearing_returns_do_not_block_the_only_route_permanently(self):
+        from path6 import N
+        start = np.zeros(3)
+        goal = [3.,0.,0.]
+        dist = np.ones((141,121))
+        dist[:, :54] = dist[:,67:] = 0.
+        path = StationRoute([[0.,0.],goal[:2]],dist,np.array([-50,-60]))
+        visit = PointVisit()
+        visit.bind(start,start,1,1,goal)
+        seen = scene([])
+        seen.occupied63 = np.zeros((N,N),bool)
+        seen.occupied63[MID+18,MID-6:MID+7] = True
+        visit.remember_retreat(path,start,scene=seen,now=1.)
+        self.assertTrue(visit.guide(path,start,start,scene=scene([]),now=5.))
+        self.assertGreater(visit.target[0],1.)
+
+    def test_early_bend_instead_of_brushing_a_pillar(self):
+        for sign in (-1,1):
+            v = scene([(1.28,.30*sign,1.5,.30*sign)])
+            self.assertEqual(sweep(v,rollout(v,.16,0.,.56),True),'CLEAR')
+            local = Local(point_goal=True)
+            local.prev[:]=[.16,0.]
+            n = local.decide(v,np.zeros(3),.1,np.array([2.5,0.]),np.zeros(2),
+                             np.empty((0,2)),np.array([.16,0.,0.]))
+            self.assertEqual(n['mode'],'DRIVE')
+            self.assertLess(sign*n['cmd'][2],0.)
+            arc = rollout(v,n['cmd'][0],n['cmd'][2],1.1)
+            self.assertGreater(corridor56(v,arc),.55)
+
+    def test_clear_path_is_still_straight(self):
+        view = scene([])
+        n = Local(point_goal=True).decide(view,np.zeros(3),.1,np.array([2.,0.]),
+                                        np.zeros(2),np.empty((0,2)),np.zeros(3))
+        self.assertGreater(n['cmd'][0],0.)
+        self.assertEqual(n['cmd'][1:],[0.,0.])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>笨笨 · 实验室地面与通道复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101b26;color:#ecf4f4;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1580px;margin:auto;padding:22px 3vw}header,nav,footer,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;margin-bottom:16px}h1{margin:0;font-size:clamp(21px,2.4vw,30px);font-weight:600}h2{font-size:16px;margin:0}
+small,footer,p,.legend{font-size:13px;color:#afc2cb}a{color:#76decc}button{font:inherit;cursor:pointer;border:1px solid #456173;color:inherit;background:transparent;border-radius:7px;padding:6px 12px}
+button:hover,button:focus-visible{border-color:#80e2cd}button[aria-pressed=true]{color:#0e2830;background:#79dfc5;border-color:#79dfc5}
+section{display:grid;grid-template-columns:minmax(0,1fr) minmax(315px,355px);gap:18px;margin:14px 0}
+article,aside{background:#1b2835;border:1px solid #354956;border-radius:12px}article{position:relative;overflow:hidden}
+aside{padding:18px}canvas{display:block;width:100%;height:clamp(480px,71vh,970px);touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}.tools{position:absolute;top:12px;left:12px;display:flex;gap:5px}.tools button{background:#112333ed;font-size:14px}
+.legend span:before{content:"";display:inline-block;width:11px;height:11px;background:var(--color);margin-right:5px;border-radius:2px}
+#cuts{display:grid;gap:8px;margin:12px 0}#cuts button{text-align:left;padding:10px}b{float:right}
+p{margin:8px 0 14px}hr{border:none;border-top:1px solid #38505b;margin:16px 0}
+table{width:100%;border-collapse:collapse}td,th{font-size:14px;text-align:right;padding:6px 0}th:first-child,td:first-child{text-align:left}th{color:#96aebc;font-weight:400}
+strong{color:#82e7d2}#label{font-size:18px;margin-bottom:6px}#cursor{position:absolute;right:10px;bottom:10px;background:#101b26d9;padding:4px 10px;border-radius:4px}
+@media(max-width:900px){section{grid-template-columns:1fr}canvas{height:55vh}main{padding:14px}nav{gap:5px}nav button{font-size:13px}}
+</style>
+<main>
+<header><div><small>AS2　 /　笨笨　 /　阶段 05</small><h1>实验室地面与通道复核</h1></div><small>离线候选　·　未发布到机器人</small></header>
+<nav id="modes"><button>起点基准</button><button>局部地面</button><button>多视角复核</button><label><input type="checkbox" id="line" checked> 走查轨迹</label></nav>
+<section>
+<article><canvas id="map" aria-label="地图。滚轮缩放，拖动平移，选择右侧通道可放大。"></canvas>
+<div class="tools"><button id="home">全图</button><button id="plus">＋</button><button id="minus">－</button></div>
+<small id="cursor">滚轮缩放 · 拖动平移</small></article>
+<aside>
+<h2>检查位置　<small>选择区域查看局部</small></h2>
+<div id="cuts"></div>
+<div id="label"></div><div id="detail"></div>
+<hr><h2>整趟走查</h2>
+<table><thead><tr><th>计算方式</th><th>中心冲突</th><th>可见地面</th></tr></thead><tbody id="rows"></tbody></table>
+<p id="notes"></p>
+<p>白色虚线框为检查范围，绿色实线框为估算的共同空隙。宽度沿整段方向计算，不等于门框实测宽度。统计未包含步态摆动、玻璃漏检或定位误差。</p>
+</aside>
+</section>
+<div class="legend"><span style="--color:#dee8db">实测地面</span><span style="--color:#e3704b">占据或下陷</span><span style="--color:#f5c141">低回波冲突，仍阻挡</span><span style="--color:#1b2835;outline:1px solid transparent">未知</span><span style="--color:#2271be">实测轨迹</span>＋X 向上，＋Y 向左</div>
+<footer><a id="replay">走查回放</a><a href="zones.html">语义标注草稿</a><a href="occupied.ot">三维 OctoMap</a><a href="grid.npz">二维栅格</a><a href="mapping.json">复核数据</a></footer>
+</main>
+<script>
+const D=__MAP__;
+const el=id=>document.getElementById(id),canvas=el('map'),ctx=canvas.getContext('2d'),C=D.cell_m;
+const choices=[...el('modes').querySelectorAll('button')],cm=v=>(v*100).toFixed(1)+' cm';
+const W=D.shape_xy[1],H=D.shape_xy[0],X=(H+D.origin_index[0])*C,Y=(W+D.origin_index[1])*C;
+let layer=2,selected=-1,zoom=1,cx=W/2,cy=H/2,drag=null;
+const xy=(x,y)=>[(Y-y)/C,(X-x)/C];
+const images=D.layers.map(m=>{const img=new Image();img.src=m.file;img.onload=()=>draw();return img});
+const cuts=D.sections.map((row,i)=>{
+ const b=document.createElement('button');b.onclick=()=>focusCut(i);el('cuts').append(b);return b;
+});
+function details(){
+ choices.forEach((b,i)=>b.setAttribute('aria-pressed',i===layer));
+ cuts.forEach((b,i)=>{b.setAttribute('aria-pressed',i===selected);const item=D.sections[i];b.textContent=item.name;
+ const value=document.createElement('b');value.textContent=cm(item.measurements[layer].width_m);b.prepend(value)});
+ const item=D.sections[selected];el('label').textContent=item?item.name:'全场 2 cm 栅格';
+ if(item){
+  const m=item.measurements[layer];
+  el('detail').innerHTML='<strong>'+cm(m.width_m)+'</strong>　'+(m.fit42?'42 cm 包络几何复核通过':m.fit38?'仅 38 cm 包络几何复核通过':'直行空间不足')+
+  '<p>检查长度 '+item.length_m.toFixed(2)+' m。最终 5 cm 兼容图在同一处的共同净宽为 '+cm(item.coarse.width_m)+'。</p>';
+ }else el('detail').textContent=D.floor_fits+' / '+D.integrated_frames+' 帧有可靠地面基准，定位参考 '+D.reference_frames+' 帧。';
+ el('rows').innerHTML=D.layers.map((m,i)=>'<tr style="color:'+(i===layer?'#79dfc5':'inherit')+'"><td>'+choices[i].textContent+'</td><td>'+m.center_blocked+'</td><td>'+m.observed_m2.toFixed(1)+' m²</td></tr>').join('');
+ const m=D.layers[layer];
+ el('notes').textContent='共 '+D.trajectory_frames+' 个位姿，中心位于未知格 '+m.center_unknown+' 个。按完整机身逐姿态静态复核，42 cm 包络通过 '+m.fit42+' 个，38 cm 包络通过 '+m.fit38+' 个。断点未连线。';
+}
+function scale(){return zoom*Math.min(canvas.clientWidth/W,canvas.clientHeight/H)}
+function focusCut(i){
+ selected=i;const m=D.sections[i];[cx,cy]=xy(m.x_m,m.y_m);zoom=Math.min(W,H)*C/(Math.max(m.length_m,m.width_m)+1.1);
+ details();draw()
+}
+function draw(){
+ const w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
+ if(!w||!h)return;
+ canvas.width=w*dpr;canvas.height=h*dpr;const r=scale();ctx.scale(dpr,dpr);ctx.save();
+ ctx.translate(w/2,h/2);ctx.scale(r,r);ctx.translate(-cx,-cy);
+ ctx.imageSmoothingEnabled=r<1;
+ if(images[layer].naturalWidth)ctx.drawImage(images[layer],0,0);
+ if(el('line').checked){
+  ctx.strokeStyle='#2271be';ctx.lineWidth=2/r;ctx.beginPath();
+  for(const pts of D.route)pts.forEach(([x,y],i)=>i?ctx.lineTo(...xy(x,y)):ctx.moveTo(...xy(x,y)));
+  ctx.stroke()
+ }
+ D.sections.forEach((m,i)=>{
+  const k=m.measurements[layer],a=m.yaw_deg*Math.PI/180;
+  ctx.save();ctx.translate(...xy(m.x_m,m.y_m));ctx.rotate(-a);
+  ctx.strokeStyle='#142b42';ctx.lineWidth=3/r;ctx.strokeRect(-m.width_m/2/C,-m.length_m/2/C,m.width_m/C,m.length_m/C);
+  ctx.setLineDash([5/r,4/r]);ctx.strokeStyle='#fff';ctx.lineWidth=1.5/r;ctx.strokeRect(-m.width_m/2/C,-m.length_m/2/C,m.width_m/C,m.length_m/C);
+  if(k.width_m>0){
+   ctx.setLineDash([]);ctx.strokeStyle='#007451';ctx.lineWidth=2/r;
+   ctx.fillStyle='#00c88329';
+   const rect=[(-k.offset_m-k.width_m/2)/C,-m.length_m/2/C,k.width_m/C,m.length_m/C];ctx.fillRect(...rect);ctx.strokeRect(...rect)
+  }
+  ctx.restore();
+  if(selected<0){const [u,v]=xy(m.x_m,m.y_m);ctx.save();ctx.translate(u,v);ctx.scale(1/r,1/r);ctx.font='bold 13px sans-serif';ctx.strokeStyle='#112638';ctx.lineWidth=4;ctx.fillStyle='#fff';ctx.textAlign='center';ctx.strokeText(m.name,0,-23);ctx.fillText(m.name,0,-23);ctx.restore()}
+ });
+ ctx.restore();const bar=r>2?.2:2;ctx.fillStyle='#f4fbff';ctx.fillRect(16,h-19,bar*r/C,3);ctx.font='12px system-ui';ctx.fillText(bar+' m',16,h-27)
+}
+choices.forEach((b,i)=>b.onclick=()=>{layer=i;details();draw()});
+el('line').onchange=draw;el('home').onclick=()=>{cx=W/2;cy=H/2;zoom=1;selected=-1;details();draw()};
+function magnify(f,x=0,y=0){const old=scale();zoom=Math.min(32,Math.max(.8,zoom*f));cx+=x*(1/old-1/scale());cy+=y*(1/old-1/scale());draw()}
+el('plus').onclick=()=>magnify(1.4);el('minus').onclick=()=>magnify(1/1.4);
+canvas.onwheel=e=>{e.preventDefault();magnify(e.deltaY<0?1.22:1/1.22,e.offsetX-canvas.clientWidth/2,e.offsetY-canvas.clientHeight/2)};
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY,cx,cy];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.onpointermove=e=>{
+ if(drag){cx=drag[2]-(e.clientX-drag[0])/scale();cy=drag[3]-(e.clientY-drag[1])/scale();draw()}
+ const u=cx+(e.offsetX-canvas.clientWidth/2)/scale(),v=cy+(e.offsetY-canvas.clientHeight/2)/scale();
+ el('cursor').textContent='X '+(X-v*C).toFixed(2)+'　Y '+(Y-u*C).toFixed(2)+' m'
+};
+el('replay').href=D.geometry_url;window.onresize=draw;details();draw()
+</script>
+</html>

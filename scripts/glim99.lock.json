@@ -1,0 +1,107 @@
+{
+  "ros-humble-glim": {
+    "source": "koide3",
+    "path": "ros-humble-glim_1.2.2-0jammy_amd64.deb",
+    "sha256": "4308209967218795c64553c02de7e66504e70ab9b0ff69566aa7fad7167d132c"
+  },
+  "libgtsam-points-dev": {
+    "source": "koide3",
+    "path": "libgtsam-points-dev_1.2.2_amd64.deb",
+    "sha256": "80e7d80841a24ce2e400ba806a9c81ba0c017aa5fec02f5d269671c77f9a0615"
+  },
+  "libgtsam-notbb-dev": {
+    "source": "koide3",
+    "path": "libgtsam-notbb-dev_4.3.0_amd64.deb",
+    "sha256": "08b0c4b3293c997da30d7b6ae7dd467d9bd49f0a34f73e67da662bed027666f7"
+  },
+  "libiridescence-dev": {
+    "source": "koide3",
+    "path": "libiridescence-dev_1.1.3_amd64.deb",
+    "sha256": "e2a701550f62f35beca8c71ef7108ec96797a844c197ae89f56bbf947cd236ba"
+  },
+  "libboost1.74-dev": {
+    "source": "ubuntu",
+    "path": "pool/main/b/boost1.74/libboost1.74-dev_1.74.0-14ubuntu3_amd64.deb",
+    "sha256": "4d9c90e43f0d25db6280d1ee326771cbb76462f73b9430f06bac1de8d05b7a78"
+  },
+  "libmetis5": {
+    "source": "ubuntu",
+    "path": "pool/universe/m/metis/libmetis5_5.1.0.dfsg-7build2_amd64.deb",
+    "sha256": "357ce72c2d3698feeb54212edfadd334e06789458cece8d61636e2dadb2fb080"
+  },
+  "libspdlog-dev": {
+    "source": "ubuntu",
+    "path": "pool/universe/s/spdlog/libspdlog-dev_1.9.2+ds-0.2_amd64.deb",
+    "sha256": "2f7ba1c761782bea55e01f075acad8c93634ccf9a45515f4fb2388ca89fb78c5"
+  },
+  "libspdlog1": {
+    "source": "ubuntu",
+    "path": "pool/universe/s/spdlog/libspdlog1_1.9.2+ds-0.2_amd64.deb",
+    "sha256": "9084bee02e88fe498e69ab2625183d3d90755ff7652c2a0e545de196c90084f1"
+  },
+  "libfmt8": {
+    "source": "ubuntu",
+    "path": "pool/universe/f/fmtlib/libfmt8_8.1.1+ds1-2_amd64.deb",
+    "sha256": "e993359633e95411813fba0726f0391b7005668d52a71d56effe0b69d1de9877"
+  },
+  "libfmt-dev": {
+    "source": "ubuntu",
+    "path": "pool/universe/f/fmtlib/libfmt-dev_8.1.1+ds1-2_amd64.deb",
+    "sha256": "6e912047465e16329e1a5baadc5e61e82a095d160d2caf43c201520c1659b75f"
+  },
+  "libopencv-core4.5d": {
+    "source": "ubuntu",
+    "path": "pool/universe/o/opencv/libopencv-core4.5d_4.5.4+dfsg-9ubuntu4_amd64.deb",
+    "sha256": "320c8141aec5a415833370af0e1bd388c03283cd22c9225b045a1b40efca528f"
+  },
+  "libopencv-core-dev": {
+    "source": "ubuntu",
+    "path": "pool/universe/o/opencv/libopencv-core-dev_4.5.4+dfsg-9ubuntu4_amd64.deb",
+    "sha256": "e1b628e1e6235dab998cdd2c8282f1188c24363a17964f01b9538a1a8d4e1d69"
+  },
+  "libboost-serialization1.74.0": {
+    "source": "ubuntu",
+    "path": "pool/main/b/boost1.74/libboost-serialization1.74.0_1.74.0-14ubuntu3_amd64.deb",
+    "sha256": "903e5c691ed3553be997bbcd194134e79cda716d1683cc5924e0dd1b958fa227"
+  },
+  "libboost-timer1.74.0": {
+    "source": "ubuntu",
+    "path": "pool/universe/b/boost1.74/libboost-timer1.74.0_1.74.0-14ubuntu3_amd64.deb",
+    "sha256": "59ebb462a184af23cd3fc5e537d02bedaa64c8e9675fa1f9b9d4937f77c17073"
+  },
+  "libboost-chrono1.74.0": {
+    "source": "ubuntu",
+    "path": "pool/main/b/boost1.74/libboost-chrono1.74.0_1.74.0-14ubuntu3_amd64.deb",
+    "sha256": "147d5687ab4e36ebbdc1c9f32024fda486caf234af22c34c357973fd5569f7b3"
+  },
+  "libboost-system1.74.0": {
+    "source": "ubuntu",
+    "path": "pool/main/b/boost1.74/libboost-system1.74.0_1.74.0-14ubuntu3_amd64.deb",
+    "sha256": "184a15805bde1d0ce4eeb4c82b3007a94d9ec4bf757470cdc4d082ff6db9a129"
+  },
+  "libboost-filesystem1.74.0": {
+    "source": "ubuntu",
+    "path": "pool/main/b/boost1.74/libboost-filesystem1.74.0_1.74.0-14ubuntu3_amd64.deb",
+    "sha256": "1908710b20d1e224bad08cad2ef0e81f5623da8edf65f64c40664a51adf08702"
+  },
+  "liboctomap1.9": {
+    "source": "ubuntu",
+    "path": "pool/universe/o/octomap/liboctomap1.9_1.9.7+dfsg-3_amd64.deb",
+    "sha256": "8ff6be1d139d6c049556bc7efd9d5bddb3c03357e3fd49da6fc4eba4532c5494"
+  },
+  "liboctomap-dev": {
+    "source": "ubuntu",
+    "path": "pool/universe/o/octomap/liboctomap-dev_1.9.7+dfsg-3_amd64.deb",
+    "sha256": "09e53db4b356adcdfa156008b4c39d090dca3aec294465707c6cf6bc5710c894"
+  },
+  "nlohmann-json3-dev": {
+    "source": "ubuntu",
+    "path": "pool/universe/n/nlohmann-json3/nlohmann-json3-dev_3.10.5-2_all.deb",
+    "sha256": "0c0ab9e6baf27a930990729b3ad7123b12dfd353e7bac7bf6c77aa03eab5c639"
+  },
+  "libglfw3": {
+    "source": "ubuntu",
+    "path": "pool/universe/g/glfw3/libglfw3_3.3.6-1_amd64.deb",
+    "sha256": "a7fe08d4ded1c376e8b008fdeef220b8a0335258a05c542982424cdb43b61af3"
+  }
+}

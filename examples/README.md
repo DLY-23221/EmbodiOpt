@@ -1,0 +1,21 @@
+# 可复现示例
+
+从仓库根目录运行。所有示例均不发运动指令，前两个只用 Python 3.10 标准库。
+
+| 示例 | 命令 | 观察什么 |
+| --- | --- | --- |
+| [工具参数校验](agent_tools.py) | `python3.10 examples/agent_tools.py` | 读取找物参数，并验证默认模式拒绝接近动作。这里直接测试工具解析，不加载 Qwen。 |
+| [巡检报告](inspection_report.py) | `python3.10 examples/inspection_report.py` | 生成一轮合成的 HTML、JSON、CSV，终端打印可打开的本地地址。 |
+| [拐角跟随](follow_sim.py) | `.venv/bin/python examples/follow_sim.py corner` | 跟随控制器何时从行走切换到转向、何时达到目标间距。 |
+| 后退重规划 | `.venv/bin/python examples/follow_sim.py back` | 模拟有已知后方地面的绕障恢复。 |
+| 受阻停车 | `.venv/bin/python examples/follow_sim.py closed` | 无可连通路径时返回 `DISCONNECTED`。 |
+
+## 日报示例
+
+| 检查时间 | 检查人 | 检查项目 | 检查情况 |
+| --- | --- | --- | --- |
+| 09:30:00 | 笨笨（宇树 AS2） | 小车数量 | 实见 2 辆，登记 2 辆 |
+| 09:30:10 | 笨笨（宇树 AS2） | 机器人数量 | 实见 2 台，登记 3 台，少 1 台 |
+| 09:30:20 | 笨笨（宇树 AS2） | 会议室人员和照明 | 未见人，开灯，门开 |
+
+上表数据为示意。脚本使用实际运行时间，输出到单独的 `reports/examples/demo_*/`。重复运行会新建示例目录。查看完整仿真请运行 `bash follow.sh --simulate`，打开终端给出的 `routes.html`。

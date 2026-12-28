@@ -1,0 +1,168 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>实验室巡检图 · 笨笨 AS2</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#17374b;background:#f5f6f4;font:15px/1.55 system-ui,"Noto Sans CJK SC",sans-serif}
+header,main,footer{max-width:1540px;margin:auto;padding:20px 3%}
+header,.tools,.row,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-top:26px}h1,h2,p{margin:0}h1{font-size:27px;font-weight:680;letter-spacing:.03em}h2{font-size:20px}
+small,.eyebrow,footer{font-size:13px;color:#597080}.eyebrow{color:#077264;font-weight:700;letter-spacing:.12em}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(365px,32%);gap:20px;padding-top:0;padding-bottom:0;align-items:start}
+section{background:#fff;border:1px solid #dbe2e1;border-radius:15px;overflow:hidden}
+.tools{padding:14px 18px}b{font-weight:650}button,a{color:#096c63;font:inherit;cursor:pointer}
+button{border:1px solid #cddbd9;border-radius:7px;background:white;padding:5px 10px}
+button:hover,button:focus-visible{background:#edf7f4}button.active{background:#0d665f;border-color:#0d665f;color:white}
+.tag{display:inline-block;border-radius:6px;color:#834823;background:#fff1df;font-size:13px;padding:5px 10px}
+label{cursor:pointer;font-size:14px}input{accent-color:#0d665f}svg{display:block;width:100%;background:#eff1ee;touch-action:none;user-select:none}
+.legend{padding:13px 18px;font-size:13px;color:#476174;display:flex;flex-wrap:wrap;gap:9px 18px}
+.legend i{font-style:normal;margin-right:4px}.nav{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:14px;border-bottom:1px solid #e6ebea}
+.card{padding:18px}.card p{font-size:14px;color:#405867;margin:8px 0 13px;min-height:43px}
+.figure{display:block;position:relative;background:#f1f5f4;aspect-ratio:16/9}
+.figure img{display:block;width:100%}.figure svg{position:absolute;inset:0;background:transparent}
+.tabs{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0}.tabs button{font-size:13px;padding:4px 8px}
+.item{display:flex;gap:10px;border-top:1px solid #e4e9e9;padding:10px 0;align-items:center}
+.item b{min-width:74px;font-size:14px}.item small{display:block;font-variant-numeric:tabular-nums}
+.item strong{color:#a25b19;font-size:13px;font-weight:500}.details{background:#f1f6f5;padding:11px 13px;font-size:13px;border-radius:7px}
+.details div+div{margin-top:5px}.detailTitle{font-size:13px;margin:17px 0 6px;color:#537070}
+footer a{margin-left:14px}summary{cursor:pointer;color:#275a67}#verify{font-size:14px;padding:0 18px 14px}#verify div{padding-top:5px}
+@media(max-width:960px){main{grid-template-columns:1fr}header{padding-top:15px}h1{font-size:22px}.nav{grid-template-columns:repeat(3,1fr)}}
+</style>
+<header><div><div class="eyebrow">AS2　/　笨笨　·　巡检准备</div><h1>实验室语义地图</h1></div>
+<div><span id="stats"></span>　<span class="tag">离线候选 · 尚未下发</span></div></header>
+<main>
+<section>
+<div class="tools"><b>平面图</b>
+<label><input id="route" type="checkbox"> 区域连通</label><label><input id="door" type="checkbox"> 模拟开门</label>
+<div><button id="minus" aria-label="缩小">−</button> <button id="plus" aria-label="放大">＋</button> <button id="reset">全图</button></div></div>
+<svg id="map" aria-label="可缩放的设备和观察点地图"></svg>
+<div class="legend"><span><i style="color:#2e485e">■</i>占用</span><span>□ 已知地面</span><span><i style="color:#ccd4d3">■</i>未知</span>
+<span><i style="color:#dd6a2c">●</i>参考目标</span><span><i style="color:#007969">➤</i>观察姿态</span><span>○ 原拍摄点</span><span style="color:#94620b">虚线为估计区域</span></div>
+<details id="verify"><summary id="routeSummary"></summary><div id="checks"></div></details>
+</section>
+<section><div class="nav" id="nav"></div>
+<div class="card">
+<div class="row"><h2 id="title"></h2><span class="tag" id="amount"></span></div>
+<p id="note"></p>
+<a class="figure" id="photo" target="_blank" rel="noopener"><img id="pic" alt="现场参考照片"><svg id="boxes" viewBox="0 0 1920 1080"></svg></a>
+<div class="tabs" id="tabs"></div><small id="caption"></small>
+<div class="detailTitle">观察姿态　X / Y（米）· 朝向（度）</div><div id="positions"></div>
+<div class="detailTitle">多视角表面位置　·　不代表实测精度</div>
+<div class="details" id="targets"></div>
+</div></section>
+</main>
+<footer><span id="revision"></span><span>数量为预期清单，照片为历史记录。<a href="zones.html">查看标注</a><a href="semantic.json">坐标数据</a><a href="inspection99.json">复核记录</a></span></footer>
+<script>
+const T=__ATLAS__,D=T.data,M=T.marks,$=id=>document.getElementById(id)
+const names={CART:'小车区',ROBOT:'机器人区','EXT-A':'灭火器 A','EXT-B':'灭火器 B','EXT-C':'灭火器 C',MEETING:'会议室'}
+const labels={CART:[10.7,-1.65],ROBOT:[.3,5.7],'EXT-A':[11.9,5.65],'EXT-B':[-2.2,-2.15],'EXT-C':[-3.1,-11.5],MEETING:[-9.8,5.65]}
+const views={'CART-C':'后方','CART-L':'左侧','CART-R':'右侧','MEETING-C':'门外','MEETING-L':'室内一','MEETING-R':'室内二'}
+const rad=M.axes_deg*Math.PI/180,c=Math.cos(rad),s=Math.sin(rad)
+const lab=(u,v)=>[T.anchor[0]+u*50,T.anchor[1]-v*50],pt=([x,y])=>lab(c*x+s*y,c*y-s*x)
+const points=arr=>arr.map(pt).join(' '),fixed=(n)=>n.toFixed(2),coords=p=>p.slice(0,2).map(fixed).join(' / ')
+const keys=Object.keys(names),slots=k=>Object.keys(D.stations).filter(n=>n.slice(0,-2)===k)
+const svg=$('map'),[W,H]=T.size
+let focus='CART',zoom=1,cx=W/2,cy=H/2,drag=null
+$('stats').textContent=keys.length+' 个区域　·　'+Object.keys(D.stations).length+' 个观察姿态'
+$('revision').textContent='底图 '+D.revision.slice(0,12)+'　·　GLIM 坐标　·　2 cm 栅格'
+$('routeSummary').textContent='门外连通检查 '+T.routes.filter(e=>e.xy).length+' / '+T.routes.length+'　·　查看分段与限制'
+for(const e of T.routes){
+ const line=document.createElement('div')
+ line.textContent=e.start+' → '+e.end+'　'+(e.xy?fixed(e.length_m)+' 米':e.blocked)
+ $('checks').append(line)
+}
+$('checks').append('连线为栅格连通测试，未经逐段运动验证。实际门状态未知。'+(T.entry?'开门模拟已通过 42 厘米包络扫掠，入室仍需现场复核。':'未找到可用的入室候选。'))
+if(T.entry?.requires_edits)$('checks').append('入室路线依赖人工清除的占用格。')
+function draw(){
+ let h='<image href="floor.png" width="'+W+'" height="'+H+'"/>'
+ if($('route').checked) for(const e of T.routes.filter(e=>e.xy)) h+='<polyline points="'+points(e.xy)+'" stroke="#5486c0" stroke-width="4" fill="none" opacity=".8"/>'
+ if($('door').checked&&T.entry)h+='<polyline points="'+points(T.entry.poses)+'" stroke="#d67d00" stroke-width="6" stroke-dasharray="10 5" fill="none"/>'
+ let tags=''
+ for(const key of [...keys.filter(k=>k!==focus),focus]){
+  const z=D.zones[key],on=key===focus,color=on?'#007c69':'#506581'
+  const [u,v,x,y]=M.zones[key].rect,[tx,ty]=lab(...labels[key]),[ax,ay]=lab((u+x)/2,(v+y)/2)
+  const open=key!=='MEETING'||$('door').checked&&T.entry
+  h+='<g data-k="'+key+'" style="cursor:pointer"><polygon points="'+points(z.polygon)+'" stroke="'+color+'" stroke-width="3" stroke-dasharray="8 5" fill="'+color+'" fill-opacity="'+(on ? .12 : .045)+'"/>'
+  if(z.door)h+='<polyline points="'+points(z.door)+'" fill="none" stroke="'+(open?'#128762':'#bb6134')+'" stroke-width="7"/>'
+  for(const a of z.landmarks){
+   const [x,y]=pt(a.xy)
+   h+='<circle cx="'+x+'" cy="'+y+'" r="9" stroke="white" stroke-width="3" fill="'+(z.door?'#927047':'#de6727')+'"/>'
+  }
+  for(const n of slots(key)){
+   const p=D.stations[n],m=D.station_info[n],[x,y]=pt(p),yaw=M.axes_deg-p[2]*180/Math.PI
+   const amber=m.requires_open&&!open
+   if(m.shift_m){let [a,b]=pt(m.source_pose);h+='<circle cx="'+a+'" cy="'+b+'" r="13" fill="none" stroke="#9b5b18" stroke-width="3"/>'}
+   h+='<g transform="translate('+x+' '+y+') rotate('+yaw+')"><title>'+n+'</title>'
+   if(on)h+='<path d="M0 0 L62 -26 A67 67 0 0 1 62 26 Z" fill="#008073" opacity=".14"/>'
+   h+='<path d="M21 0 L-10 -10 L-6 0 L-10 10 Z" fill="'+(amber?'#b88935':'#00786b')+'" stroke="white" stroke-width="2.6"/></g>'
+  }
+  h+='</g>'
+  tags+='<g style="cursor:pointer" data-k="'+key+'"><path d="M'+tx+' '+ty+' L'+ax+' '+ay+'" stroke="'+color+'" stroke-width="2"/><rect x="'+(tx-82)+'" y="'+(ty-25)+'" width="164" height="50" rx="13" fill="'+(on?'#006c60':'#203f52')+'"/><text x="'+tx+'" y="'+(ty+9)+'" text-anchor="middle" font-size="25" font-weight="600" fill="#fff">'+names[key]+'</text></g>'
+ }
+ svg.innerHTML=h+tags+'<path d="M1165 1050v12h200v-12" stroke="#30495b" stroke-width="4" fill="none"/><text x="1265" text-anchor="middle" y="1040" font-size="24" fill="#30495b">4 m</text>'
+ svg.querySelectorAll('[data-k]').forEach(el=>el.onclick=()=>choose(el.dataset.k))
+}
+function frame(id){
+ const src='photos/'+id+'.jpg'
+ $('pic').src=src;$('photo').href=src
+ const boxes=M.zones[focus].views[id]||[]
+ $('boxes').innerHTML=boxes.map(([x,y,u,v])=>'<rect x="'+x+'" y="'+y+'" width="'+(u-x)+'" height="'+(v-y)+'" stroke="#ffc439" stroke-width="6" fill="none"/>').join('')
+ for(const b of $('tabs').children)b.classList.toggle('active',b.dataset.key===id)
+ $('caption').textContent=(boxes.length?'黄框为雷达取样区。':'')+(focus==='MEETING'?(id==='MEETING-L'||id==='MEETING-R'?'室内实拍。':'由门外拍摄。'):'')+'点击照片查看完整画面。'
+}
+function tab(parent,key,title,fn){
+ const b=document.createElement('button');b.dataset.key=key;b.textContent=title;b.onclick=()=>fn(key);$(parent).append(b)
+}
+function choose(key){
+ if(zoom>1 && focus!==key){
+  const [u,v,x,y]=M.zones[key].rect
+  ;[cx,cy]=lab((u+x)/2,(v+y)/2)
+  scale(zoom)
+ }
+ focus=key
+ const z=D.zones[key],spec=M.zones[key]
+ for(const b of $('nav').children)b.classList.toggle('active',b.dataset.key===key)
+ $('title').textContent=names[key];$('note').textContent=z.note
+ $('amount').textContent=key==='MEETING'?'人员 · 照明':'预期 '+z.expected+(key==='CART'?' 辆':key==='ROBOT'?' 台':' 具')
+ $('tabs').replaceChildren()
+ const list=[...new Set([...Object.values(spec.stations),...Object.keys(spec.views)])]
+ for(const id of list)tab('tabs',id,views[id]||'帧 '+id,frame)
+ frame(list[0])
+ $('positions').replaceChildren()
+ const pending=slots(key).filter(n=>D.station_info[n].requires_edits)
+ if(pending.length||(key==='MEETING'&&T.entry?.requires_edits)){
+  const msg=document.createElement('small')
+  msg.textContent='依赖人工清图，需现场复核 · '+(key==='MEETING'?'入室路线':pending.map(n=>views[n]||'主视角').join('、'))
+  msg.style.color='#8c4719'
+  $('positions').append(msg)
+ }
+ for(const n of slots(key)){
+  const p=D.stations[n],m=D.station_info[n],row=document.createElement('div')
+  row.className='item'
+  const detail=m.kind==='FIELD'?'实拍定位 · 待独立验收':m.shift_m?'较拍摄点移位 '+(m.shift_m*100).toFixed(1)+' cm，需补拍':m.kind==='PROPOSED'?(m.requires_open?'仅开门时可复核，待实测':'门外候选，待实测'):m.kind==='RELOCALIZED'?'原照片重新定位':'建图参考姿态'
+  row.innerHTML='<b>'+(views[n]||'主视角')+'</b><div><small>'+coords(p)+' · '+(p[2]*180/Math.PI).toFixed(1)+'°</small><strong>'+detail+'</strong></div>'
+  $('positions').append(row)
+ }
+ if(!slots(key).length)$('positions').textContent='未找到可用候选'
+ $('targets').replaceChildren()
+ for(const a of z.landmarks){
+  const row=document.createElement('div')
+  row.textContent=a.label+'　'+coords(a.xy)+' m　·　'+a.observations.length+' 视角'
+  $('targets').append(row)
+ }
+ draw()
+}
+function scale(n){
+ zoom=Math.min(6,Math.max(1,n))
+ const w=W/zoom,h=H/zoom
+ cx=Math.max(w/2,Math.min(W-w/2,cx));cy=Math.max(h/2,Math.min(H-h/2,cy))
+ svg.setAttribute('viewBox',[cx-w/2,cy-h/2,w,h].join(' '))
+}
+$('route').onchange=draw;$('door').onchange=()=>choose('MEETING')
+$('plus').onclick=()=>{if(zoom===1){let [u,v,x,y]=M.zones[focus].rect;[cx,cy]=lab((u+x)/2,(v+y)/2)}scale(zoom*1.55)}
+$('minus').onclick=()=>scale(zoom/1.55);$('reset').onclick=()=>scale(1)
+svg.onpointerdown=e=>{if(!e.target.closest('[data-k]')){drag=[e.clientX,e.clientY,cx,cy];svg.setPointerCapture(e.pointerId)}}
+svg.onpointermove=e=>{if(drag){const f=W/zoom/svg.clientWidth;cx=drag[2]+(drag[0]-e.clientX)*f;cy=drag[3]+(drag[1]-e.clientY)*f;scale(zoom)}}
+svg.onlostpointercapture=svg.onpointerup=svg.onpointercancel=()=>drag=null
+for(const k of keys)tab('nav',k,names[k],choose)
+scale(1);choose(focus)
+</script></html>

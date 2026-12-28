@@ -1,0 +1,211 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>笨笨 · 复核地图占用</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b151f;color:#edf4fa;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1660px;margin:auto;padding:20px 3vw}header,nav,.row,.legend{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header,.row{justify-content:space-between}h1,h2,p{margin:0}
+h1{font-size:26px;font-weight:600}h2{font-size:16px}small,p,.legend{font-size:13px;color:#a8bccb}
+.tag{font-size:13px;border:1px solid #435563;border-radius:24px;padding:5px 12px;color:#bcd0dc}
+section{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;margin:16px 0}
+aside,article{border:1px solid #304253;border-radius:14px;background:#152432;overflow:hidden}
+aside{padding:18px}article{display:flex;flex-direction:column}button{font:inherit;font-size:14px;color:#e6eff5;background:#1d3040;border:1px solid #425a6b;padding:7px 12px;border-radius:7px;cursor:pointer}
+button:hover{border-color:#75e3cb}button:disabled{cursor:default;opacity:.4}button[aria-pressed=true],#save{background:#78e3c6;color:#092b2b;border-color:transparent;font-weight:600}
+nav,.legend{padding:12px}nav .spacer{flex:1}#panel{flex:1;position:relative;min-height:clamp(460px,66vh,940px);background:#0e1c28}
+canvas{display:block;width:100%;height:100%;position:absolute;touch-action:none;cursor:crosshair}
+#coord{position:absolute;bottom:11px;right:12px;padding:4px 9px;background:#0b1725e6;font-size:13px;border-radius:6px;pointer-events:none}
+.legend span{display:inline-flex;gap:6px;align-items:center;margin-right:8px}
+i{height:10px;width:10px;display:inline-block;background:var(--c);border-radius:3px}hr{border:none;border-top:1px solid #344653;margin:15px 0}
+label{display:flex;align-items:flex-start;gap:8px;font-size:14px;margin:10px 0}input{accent-color:#62dbb7}
+input[type=checkbox]{width:16px;height:16px;flex-shrink:0;margin:3px 0}
+#range{width:100%;margin:12px 0 5px}#cuts{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}#cuts button{font-size:13px;padding:6px 9px}
+strong{color:#83e0cb}#num{font-size:25px}#save{width:100%;padding:11px}#msg{margin-top:12px;color:#b5cdde;min-height:40px}#count{font-size:14px}#coord{font-variant-numeric:tabular-nums}
+@media(max-width:930px){section{grid-template-columns:1fr}main{padding:12px}#panel{min-height:55vh}nav .spacer{display:none}}
+</style>
+<main>
+<header><div><small>AS2　/　笨笨　·　实验室导航</small><h1>复核地图占用</h1></div><div class="tag">本机编辑　·　2 cm / 格　·　保留原图</div></header>
+<section>
+<article>
+<nav><button id="pan">平移</button><button id="brush">点选 / 画笔</button><button id="box">框选</button><button id="restore">恢复</button><span class="spacer"></span><button id="undo">撤销</button><button id="raw">对照原图</button><button id="minus">−</button><button id="plus">＋</button><button id="full">全图</button></nav>
+<div id="layers"></div>
+<div id="panel"><canvas id="map"></canvas><div id="coord"></div></div>
+<div id="probe"></div>
+<div class="legend">
+<span><i style="--c:#dce7e5"></i>已知地面</span><span><i style="--c:#ffb342"></i>低矮占用</span><span><i style="--c:#f67865"></i>较高结构</span><span><i style="--c:#b093f0"></i>含下陷</span><span><i style="--c:#00ab91"></i>将清除</span><span><i style="--c:#0e1c28"></i>未知</span>
+</div></article>
+<aside>
+<div id="field"></div>
+<h2>快速定位</h2><div id="cuts"></div>
+<hr><div class="row"><h2>画笔直径</h2><strong id="size"></strong></div>
+<input id="range" type="range" min="0" max="10" value="1" aria-label="画笔直径">
+<p>滚轮缩放，右键拖动平移。放大后点选杂点，或拖框批量选择。恢复画笔可取消选中。</p>
+<hr><h2>允许选择的占用</h2>
+<p>默认仅黄色低矮点。混合格需同时允许所含类别。</p>
+<label><input type="checkbox" id="structure">包括较高结构，已核实没有实物</label>
+<label><input type="checkbox" id="drop">包括下陷，已核实地面平整</label>
+<hr><div class="row"><span id="count"><strong id="num">0</strong> 格</span><b id="area">0 m²</b></div>
+<p id="types"></p>
+<label><input type="checkbox" id="confirm">我已现场确认所选位置地面正常、没有障碍物。</label>
+<button id="save" disabled>导出清理标注</button>
+<p id="msg" role="status">导出后由本地程序重新生成导航图和通道报告。不会向机器狗发令。</p>
+</aside></section>
+<div class="row"><small id="rev"></small><small>上方 +X　·　左侧 +Y　·　虚线为通道复核范围</small></div>
+</main>
+<script>
+'use strict'
+const D=__CLEAN_DATA__,base=D.base,$=id=>document.getElementById(id),m=$('map'),ctx=m.getContext('2d');
+const [H,W]=base.shape_xy,[L,T]=base.origin_index,labels=Uint8Array.from(atob(D.labels),x=>x.charCodeAt(0));
+const selected=new Set(D.previous?.cells||[]),history=[],source=document.createElement('canvas'),edited=document.createElement('canvas');
+const kinds=['未知','低矮点','较高结构','低矮及较高结构','下陷','下陷和低矮点','下陷和较高结构','混合占用','地面'];
+let w,h,z=1,tx=0,ty=0,mode='pan',down=null,cursor=null,original=false;
+$('structure').checked=!!D.previous?.include_structure;$('drop').checked=!!D.previous?.include_drop;
+$('rev').textContent='原图版本 '+base.revision.slice(0,16)+'　/　'+base.sha256.slice(0,8);
+const rad=()=>Number($('range').value);
+const color=k=>k===0?'#0e1c28':k===8?'#dce7e5':k&4?'#b093f0':k&2?'#f67865':'#ffb342';
+const masked=(id)=>{let k=labels[id];return k>0&&k<8&&(!(k&2)||$('structure').checked)&&(!(k&4)||$('drop').checked)};
+const pixel=(x,y)=>(H-1-y)*W+W-1-x;
+function paint(id,on){
+ if(on)selected.add(id);else selected.delete(id);
+ let c=edited.getContext('2d');c.fillStyle=on?'#00ab91':color(labels[id]);c.fillRect(W-1-id%W,H-1-Math.floor(id/W),1,1)
+}
+function init(){
+ for(let img of [source,edited]){img.width=W;img.height=H}
+ let c=source.getContext('2d'),im=c.createImageData(W,H);
+ let palette=kinds.map((_,k)=>parseInt(color(k).slice(1),16));
+ for(let j=0;j<labels.length;j++){
+   let rgb=palette[labels[labels.length-1-j]],a=4*j;
+   im.data[a]=rgb>>16;im.data[a+1]=(rgb>>8)&255;im.data[a+2]=rgb&255;im.data[a+3]=255
+ }
+ c.putImageData(im,0,0);edited.getContext('2d').drawImage(source,0,0);
+ for(let id of selected)paint(id,true)
+}
+function summary(changed=false){
+ if(changed)$('confirm').checked=false;
+ let l=0,s=0,d=0;
+ for(let i of selected){if(labels[i]===1)l++;if(labels[i]&2)s++;if(labels[i]&4)d++}
+ $('types').textContent='仅低矮 '+l+'，含较高结构 '+s+'，含下陷 '+d+'。';
+ $('num').textContent=selected.size;$('area').textContent=(selected.size*.0004).toFixed(4)+' m²';
+ $('size').textContent=(rad()*2+1)*2+' cm';$('undo').disabled=!history.length;
+ $('save').disabled=!$('confirm').checked||!selected.size||!!down||original
+}
+let fieldView;
+function draw(){
+ ctx.setTransform(m.width/w,0,0,m.height/h,0,0);ctx.clearRect(0,0,w,h);
+ ctx.save();ctx.translate(tx,ty);ctx.scale(z,z);ctx.imageSmoothingEnabled=false;
+ ctx.drawImage(original?source:edited,0,0);
+ if(z>=12){
+   ctx.strokeStyle='#16283d33';ctx.lineWidth=1/z;ctx.beginPath();
+   for(let i=Math.max(0,Math.floor(-tx/z));i<=Math.min(W,(w-tx)/z);i++){ctx.moveTo(i,0);ctx.lineTo(i,H)}
+   for(let j=Math.max(0,Math.floor(-ty/z));j<=Math.min(H,(h-ty)/z);j++){ctx.moveTo(0,j);ctx.lineTo(W,j)}
+   ctx.stroke()
+ }
+ ctx.restore();
+ if(fieldView)fieldView.draw();
+ if(!fieldView)for(let c of D.sections){
+   let x=tx+z*(W+T-50*c.y_m),y=ty+z*(H+L-50*c.x_m);
+   ctx.save();ctx.translate(x,y);ctx.rotate(-Math.PI/2-c.yaw_deg*Math.PI/180);ctx.strokeStyle='#16849d';ctx.setLineDash([6,5]);
+   ctx.lineWidth=1.6;ctx.strokeRect(-25*c.length_m*z,-25*c.width_m*z,c.length_m*50*z,c.width_m*50*z);ctx.restore();
+   if(z<2){ctx.font='bold 13px system-ui';ctx.lineWidth=3;ctx.strokeStyle='#102231';ctx.strokeText(c.name,x-32,y-30);ctx.fillStyle='#fff';ctx.fillText(c.name,x-32,y-30)}
+ }
+ if(cursor&&!original){
+   const [x,y]=cursor;
+   ctx.lineWidth=1.7;ctx.strokeStyle='#00508c';
+   if(down?.mode==='box'){
+     let a=down.first;const x1=Math.min(a[0],x),y1=Math.min(a[1],y);
+     ctx.strokeRect(tx+x1*z,ty+y1*z,(Math.abs(a[0]-x)+1)*z,(Math.abs(a[1]-y)+1)*z)
+   }else if(mode==='restore'||mode==='brush'){
+     ctx.beginPath();ctx.arc(tx+(x+.5)*z,ty+(y+.5)*z,(rad()+.5)*z,0,Math.PI*2);ctx.stroke()
+   }
+ }
+ let length=[.02,.05,.1,.2,.5,1,2,5].filter(x=>50*x*z<=120).pop()||.02;
+ ctx.fillStyle='#0b1725e6';ctx.fillRect(10,h-47,140,39);ctx.fillStyle='#f2f7fb';ctx.fillRect(20,h-19,50*length*z,3);
+ ctx.font='12px system-ui';ctx.fillText(length+' m',20,h-26);
+ if(original){ctx.fillStyle='#111d2f';ctx.fillRect(10,10,150,30);ctx.fillStyle='#fff';ctx.fillText('原图对照 · 暂停编辑',23,30)}
+}
+function fit(c){
+ z=c?Math.min(23,Math.min(w,h)/(50*(Math.max(c.width_m,c.length_m)+1.2))):.97*Math.min(w/W,h/H);
+ tx=w/2-z*(c?W+T-c.y_m*50:W/2);ty=h/2-z*(c?H+L-c.x_m*50:H/2);cursor=null;draw()
+}
+function choose(s){
+ mode=s;for(let k of ['pan','brush','box','restore'])$(k).setAttribute('aria-pressed',s===k);
+ m.style.cursor=mode==='pan'?'grab':'crosshair';draw()
+}
+function zoom(x,y,scale){if(down)return;let f=Math.max(.12,Math.min(44,z*scale))/z;tx=x+(tx-x)*f;ty=y+(ty-y)*f;z*=f;cursor=null;draw()}
+function move(e){
+ let b=m.getBoundingClientRect(),x=e.clientX-b.left,y=e.clientY-b.top;
+ cursor=[Math.floor((x-tx)/z),Math.floor((y-ty)/z)];
+ let [i,j]=cursor;
+ $('coord').textContent=i>=0&&i<W&&j>=0&&j<H?
+ 'X '+((H-j-.5+L)*.02).toFixed(2)+'　Y '+((W-i-.5+T)*.02).toFixed(2)+' m　'+kinds[labels[pixel(i,j)]]:'图外';
+ if(fieldView)fieldView.inspect(i,j);
+ return [x,y]
+}
+function edit(x,y,on){
+ if(x<0||y<0||x>=W||y>=H)return;
+ let id=pixel(x,y);
+ if(selected.has(id)===on||on&&!masked(id))return;
+ down.diff.push(id);paint(id,on)
+}
+function stroke(){
+ let [ax,ay]=down.last,[x,y]=cursor,steps=Math.max(1,Math.abs(x-ax),Math.abs(y-ay)),r=rad();
+ for(let n=0;n<=steps;n++){
+   let i=Math.round(ax+(x-ax)*n/steps),j=Math.round(ay+(y-ay)*n/steps);
+   for(let dx=-r;dx<=r;dx++)for(let dy=-r;dy<=r;dy++)if(dx*dx+dy*dy<=(r+.5)**2)edit(i+dx,j+dy,down.mode==='brush')
+ }
+ down.last=cursor
+}
+m.onpointerdown=e=>{
+ if(down)return;let start=move(e);m.setPointerCapture(e.pointerId);
+ down={mode:original||e.button!==0?'pan':mode,start,tx,ty,last:cursor,first:cursor,diff:[],id:e.pointerId};
+ if(['brush','restore'].includes(down.mode))stroke();summary();draw()
+}
+m.onpointermove=e=>{
+ if(down&&down.id!==e.pointerId)return;
+ let [x,y]=move(e);
+ if(down?.mode==='pan'){tx=down.tx+x-down.start[0];ty=down.ty+y-down.start[1]}
+ else if(down&&down.mode!=='box')stroke();
+ draw()
+}
+function end(e){
+ if(!down||down.id!==e.pointerId)return;
+ if(e.type==='pointerup'){
+   move(e);
+   if(down.mode==='box'){
+    let [a,b]=down.first,[x,y]=cursor;
+    for(let j=Math.max(0,Math.min(b,y));j<=Math.min(H-1,Math.max(b,y));j++)
+     for(let i=Math.max(0,Math.min(a,x));i<=Math.min(W-1,Math.max(a,x));i++)edit(i,j,true)
+   }else if(down.mode!=='pan')stroke()
+ }
+ let changed=down.diff.length>0;
+ if(changed)history.push({ids:down.diff,undo:down.mode==='restore'});
+ if(down.mode!=='pan')$('msg').textContent=changed?'本次改变 '+down.diff.length+' 格，青绿色表示将清除的占用。':'未改变格子。请检查所选颜色是否允许清理。';
+ down=null;summary(changed);draw()
+}
+m.onpointerup=m.onpointercancel=end;
+m.onpointerleave=()=>{if(!down){cursor=null;draw()}};
+m.oncontextmenu=e=>e.preventDefault();
+m.onwheel=e=>{e.preventDefault();zoom(...move(e),Math.exp(Math.sign(-e.deltaY)*.24))};
+for(let k of ['pan','brush','box','restore'])$(k).onclick=()=>choose(k);
+$('range').oninput=()=>{summary();draw()};
+$('confirm').onchange=()=>summary();
+for(let k of ['structure','drop'])$(k).onchange=()=>{
+ let blocked=[...selected].some(id=>!masked(id));if(blocked){$(k).checked=true;$('msg').textContent='已有选区含该类别，请先恢复相关格子。'}summary(true)
+};
+$('undo').onclick=()=>{
+ if(!history.length||down)return;
+ let {ids,undo}=history.pop();for(let id of ids){if(undo&&labels[id]&2)$('structure').checked=true;if(undo&&labels[id]&4)$('drop').checked=true;paint(id,undo)}
+ original=false;$('raw').setAttribute('aria-pressed',false);$('msg').textContent='已撤销上一笔。';summary(true);draw()
+};
+$('raw').onclick=()=>{original=!original;$('raw').setAttribute('aria-pressed',original);summary();draw()};
+$('plus').onclick=()=>zoom(w/2,h/2,1.6);$('minus').onclick=()=>zoom(w/2,h/2,.625);$('full').onclick=()=>fit();
+$('save').onclick=()=>{
+ if($('save').disabled||![...selected].every(masked))return;
+ const doc={...base,cells:[...selected].sort((a,b)=>a-b),confirmed_clear:true,include_structure:$('structure').checked,include_drop:$('drop').checked};
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(doc)],{type:'application/json'}));a.download=fieldView?'as2-field-'+base.revision.slice(0,8)+'.json':'as2-map-edits.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+ $('msg').textContent='已导出 '+a.download+'。请保留下载文件，后续按此标注生成新图。'
+}
+for(let c of D.sections){let b=document.createElement('button');b.textContent=c.name;b.onclick=()=>{fit(c);choose(fieldView?'pan':'brush')};$('cuts').append(b)}
+init();
+/* FIELD_REVIEW */
+new ResizeObserver(()=>{let b=m.getBoundingClientRect(),first=!w;tx+=(b.width-(w||0))/2;ty+=(b.height-(h||0))/2;w=b.width;h=b.height;m.width=Math.round(w*devicePixelRatio);m.height=Math.round(h*devicePixelRatio);if(first)fit(fieldView?.focus);choose(mode)}).observe(m);
+summary()
+</script></html>

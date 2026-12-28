@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>笨笨 · 建图复核</title>
+<style>
+*{box-sizing:border-box}body{background:#0e1821;color:#ecf6fa;font:16px/1.65 system-ui;margin:2% auto;padding:0 4%;max-width:1440px}
+header{color:#6edec5;letter-spacing:.13em}h1{font-size:26px;margin:5px 0 14px}main{display:grid;grid-template-columns:2fr 1fr;gap:24px}
+canvas{width:100%;display:block;border:1px solid #345160;cursor:crosshair}aside{padding:18px;background:#152634;border-radius:12px}
+label{margin-right:10px}input{accent-color:#41c8ad}input[type=range]{width:100%}small,p{color:#adc1cf}
+b{font-size:21px;color:#7ee3ce}li{margin:8px 0;color:#ffce84}ul{padding-left:18px}a{color:#7edbd5}
+@media(max-width:800px){main{grid-template-columns:1fr}}
+</style>
+<header>AS2　/　笨笨　·　候选地图</header><h1>实验室覆盖与回环复核</h1>
+<main><section>
+<label><input id="path" type="checkbox" checked>优化轨迹</label><label><input id="raw" type="checkbox">原始里程计</label>
+<label><input id="links" type="checkbox" checked>回环</label> <small>每格 1 米　↑ +X　← +Y</small>
+<canvas width="1000" height="1000" id="map"></canvas>
+<small>蓝色为单站地面，青色为多站地面，白色为结构，橙色为障碍观测，深色为未确认。轨迹连线只表示采样顺序。</small>
+</section><aside><b id="summary"></b><p id="stats"></p>
+<strong>查看关键帧</strong><input type="range" id="pick" min="1" value="1">
+<div id="pose"></div><small>拖动滑块或点击轨迹选点。绿色箭头表示机头方向。</small>
+<h3>回环检查</h3><div id="loops"></div><details><summary>查看约束与残差</summary><small id="errors"></small></details>
+<ul id="notes"></ul><p>采集范围以外的面积未知。末帧只用于重定位复核，未参与建图。里程计和重定位结果一致仍需独立实测。</p>
+<a href="zones.html">在本次候选图上标记目标区域</a>
+<p>标注只适用于本版本。请先核验回环与定位，再正式登记巡检点。</p>
+<a href="trajectory.json">轨迹数据</a>　<a href="survey.json">建图记录</a></aside></main>
+<script>
+const d=/*DATA*/, el=id=>document.getElementById(id), m=d.metrics, c=el("map"), g=c.getContext("2d"), im=new Image();
+const fmt=x=>x.toFixed(2), xy=p=>[500+(d.center[1]-p[1])*d.scale,500+(d.center[0]-p[0])*d.scale];
+el("summary").textContent=m.stations+" 个建图帧 · "+fmt(m.floor_m2)+" m² 地面";
+el("stats").textContent="多站覆盖 "+fmt(m.repeated_m2)+" m²　采样点连线 "+fmt(m.sampled_path_m)+" m　净空连通区 "+d.connected+" 个　最大 "+fmt(d.clear)+" m²";
+el("loops").textContent=d.loops.length+" 条约束，其中跨区域回访 "+m.revisits.length+" 条。最大位置修正 "+fmt(m.max_shift_m*100)+" cm。末帧复核"+(d.holdout?"通过":"未通过")+"。";
+el("errors").innerText=d.loops.map(l=>"第 "+(l.pair[0]+1)+" ↔ "+(l.pair[1]+1)+" 帧　"+l.source+"　"+fmt(l.before_m*100)+" → "+fmt(l.after_m*100)+" cm").join("\n");
+m.notes.forEach(t=>{let li=document.createElement("li");li.textContent=t;el("notes").append(li)});
+el("pick").max=m.stations;
+function line(a,b,color,w=3){g.strokeStyle=color;g.lineWidth=w;g.beginPath();g.moveTo(...a);g.lineTo(...b);g.stroke()}
+function dot(a,r,col){g.fillStyle=col;g.beginPath();g.arc(...a,r,0,2*Math.PI);g.fill()}
+function draw(){
+ if(!im.naturalWidth)return;
+ g.drawImage(im,0,0);
+ const pts=d.poses.map(xy),raw=d.raw.map(xy), i=+el("pick").value-1,p=d.poses[i],a=pts[i];
+ if(el("raw").checked)raw.slice(1).forEach((b,k)=>!m.joins.includes(k+1)&&line(raw[k],b,"#f1f4ff",5));
+ if(el("path").checked)pts.forEach((b,k)=>{if(k&&!m.joins.includes(k))line(pts[k-1],b,m.gaps_after.includes(k)?"#ff7843":"#ffdf66");dot(b,4,"#ffdf66")});
+ if(el("links").checked)d.loops.forEach(({pair:[u,v]})=>{line(pts[u],pts[v],"#f595ff",4);dot(pts[v],6,"#f595ff")});
+ g.save();g.translate(...a);g.rotate(-p[2]);g.beginPath();g.moveTo(0,-23);g.lineTo(10,9);g.lineTo(0,4);g.lineTo(-10,9);g.closePath();g.fillStyle="#90ff85";g.fill();g.restore();
+ el("pose").textContent="第 "+(i+1)+" 帧　X "+fmt(p[0])+" m　Y "+fmt(p[1])+" m　朝向 "+fmt(p[2]*180/Math.PI)+"°";
+}
+c.onclick=e=>{let r=c.getBoundingClientRect(),ds=d.poses.map(xy).map(p=>Math.hypot(p[0]-1000*(e.clientX-r.left)/r.width,p[1]-1000*(e.clientY-r.top)/r.height));el("pick").value=ds.indexOf(Math.min(...ds))+1;draw()};
+document.querySelectorAll("input").forEach(a=>a.oninput=draw);im.onload=draw;im.src="coverage.png";
+</script></html>

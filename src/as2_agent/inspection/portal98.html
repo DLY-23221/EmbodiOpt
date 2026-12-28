@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>笨笨 · 会议室入口复核</title>
+<style>
+*{box-sizing:border-box}body{background:#f5f4ee;color:#183647;font:16px/1.65 system-ui,"Noto Sans CJK SC",sans-serif;margin:0}
+main{max-width:1370px;padding:25px 32px;margin:auto}
+header,nav,.controls,.key,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,footer{justify-content:space-between}h1,h2,p{margin:0}h1{font-size:28px;letter-spacing:1px}h2{font-size:18px}
+small,.sub{color:#4d6974;font-size:14px}.badge{background:#fae4cc;color:#92441a;padding:6px 12px;border-radius:7px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 325px;gap:20px;margin:22px 0}
+section,article{border:1px solid #dce2dc;border-radius:15px;background:white;overflow:hidden}
+article{padding:17px 20px}article+article{margin-top:12px}
+nav{padding:12px 14px}nav span{flex:1}button{font:inherit;font-size:15px;border:0;border-radius:7px;padding:7px 11px;color:#365260;background:#eff2f1;cursor:pointer}button.active{background:#0f685e;color:white}
+button:hover{box-shadow:inset 0 0 0 1px #00867a}button:disabled{opacity:.6;cursor:auto}
+canvas{width:100%;display:block;background:#172837}.controls,.key{padding:10px 15px;font-size:14px}.key{padding-top:0;gap:15px}
+input{flex:1;accent-color:#087662;min-width:70px}
+i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+.kpi{display:flex;align-items:center;gap:12px;margin:8px 0}strong{color:#08695d;font-size:28px}b{font-weight:650}
+hr{border:0;border-top:1px solid #e0e7e4;margin:12px 0}.steps p{margin:9px 0}.steps b{color:#0d7668;margin-right:5px}
+.warn{font-size:14px;background:#fff1de;border-radius:7px;color:#783806;padding:9px;margin-top:9px}
+a{color:#0d675b}footer a{margin-left:12px}#note{font-size:15px}#metrics{font-size:15px}
+@media(max-width:950px){main{padding:14px}.grid{grid-template-columns:1fr}h1{font-size:23px}nav{gap:5px}nav span{display:none}button{padding:5px 8px}}
+</style>
+<main>
+<header><div><small>AS2　 /　笨笨巡检　 /　实验室</small><h1>会议室入口与座位视角</h1></div><span class="badge">离线候选图 · 未接入实机</span></header>
+<div class="grid">
+<section>
+<nav><button data-mode="original">原图</button><button class="active" data-mode="reviewed">假设门开</button><button data-mode="closed">门关或不明</button><span></span><button data-range="all">实验室</button><button data-range="room" class="active">会议室</button><button data-range="door">看门框</button></nav>
+<canvas width="1500" height="1110" id="map" aria-label="实验室平面图、站位及候选轨迹"></canvas>
+<div class="controls"><button id="play">播放轨迹</button><input type="range" id="step" min="0" value="0" aria-label="逐步查看机身姿态"><output id="where"></output></div>
+<div class="key"><span><i style="background:#d7e6e2"></i>已知地面</span><span><i style="background:#172837"></i>未知</span><span><i style="background:#6d859a"></i>结构或边界</span><span><i style="background:#ca794a"></i>占用</span><span><i style="background:#efba49"></i>争议格</span><span><i style="background:#d14a4f"></i>路线依赖格</span></div>
+</section>
+<aside>
+<article><h2>门口还有多少空间</h2><div class="kpi"><strong id="width"></strong><small>连续地面</small></div><p id="evidence" class="sub"></p><hr><p id="note"></p><p id="slack" class="warn"></p></article>
+<article class="steps"><h2>怎样检查室内有没有人</h2><p><b>C</b> 门外看玻璃门。门关或状态不明时停在外面。</p><p><b>L / R</b> 进门后在同一位置转向两侧座位。虚线指向估计的观察方向。</p><p class="sub">确认有人可提前结束人员核对。两侧都看清才可报告未见人，缺一侧就保留待复核。</p><hr><p id="metrics"></p></article>
+<article><h2>对照历史照片</h2><p class="sub">这些是参考照片。新站位的视野仍待核实。</p><div id="photos"></div></article>
+</aside></div>
+<footer><small>每格 5 厘米 · 会议室边界和座位瞄准点为估计值</small><div><a href="doorway.json">路线数据</a><a href="doorway-evidence.json">逐格证据</a><a href="doorway.npz" download>下载双层栅格</a></div></footer>
+</main>
+<script>
+const D=@DATA@, get=id=>document.getElementById(id), canvas=get('map'),ctx=canvas.getContext('2d')
+const W=canvas.width,H=canvas.height,room=D.layer.zones.MEETING,door=room.door,plan=D.open_only,path=plan?.poses||[],step=get('step'),play=get('play')
+let mode='reviewed',range='room',timer=null
+const imgs={}
+for(const key of ['original','reviewed']){
+ const img=new Image()
+ imgs[key]=img
+ img.onload=draw
+ img.src='data:image/png;base64,'+D[key]
+}
+const center=[0,1].map(i=>(door[0][i]+door[1][i])/2)
+const avg=points=>[0,1].map(i=>points.reduce((a,p)=>a+p[i],0)/points.length)
+const cm=m=>Math.round(m*100)
+get('width').textContent=cm(Math.min(...D.before)*D.cell_m)+' → '+cm(Math.min(...D.after)*D.cell_m)+' cm'
+get('evidence').textContent='门框标注间距约 '+cm(D.door_m)+' 厘米。对比门槛前后 20 厘米内的最窄一排。'+D.scan_count+' 个附近视角复核了 '+D.tested+' 格，其中 '+D.disputed+' 格证据有冲突。'
+get('metrics').textContent=plan?'小车区到门外'+(D.approach.length?'已有全局路线。':'尚未连通。')+'门外至室内站位约 '+plan.length_m.toFixed(2)+' 米，两个观察朝向约 '+['MEETING-L','MEETING-R'].map(s=>Math.round(plan.stations[s][2]*180/Math.PI)+'°').join(' 和 ')+'。':'暂未找到穿门路线。'
+get('slack').textContent=plan?'按 '+cm(2*D.half[1])+' 厘米包络扫掠，最小剩余模型余量 '+(plan.margin_m*1000).toFixed(1)+' 毫米。定位偏差可能超过这个余量，不能据此直接通行。':'不允许用未确认的通道执行任务。'
+for(const [title,file] of [['原门外站位',D.old_photo],['门框',room.photo]]){
+ if(!file)continue
+ const a=document.createElement('a')
+ a.textContent=title+' ↗　'
+ a.href=file
+ a.target='_blank'
+ a.rel='noopener'
+ get('photos').append(a)
+}
+step.max=Math.max(0,path.length-1)
+step.value=Math.round(path.length*.42)
+function stop(){clearInterval(timer);timer=null;play.textContent='播放轨迹'}
+play.onclick=()=>{
+ if(timer){stop();return}
+ step.value=0
+ play.textContent='暂停'
+ timer=setInterval(()=>{step.value=Number(step.value)+1;draw();if(Number(step.value)>=path.length-1)stop()},45)
+}
+step.oninput=()=>{stop();draw()}
+for(const key of ['mode','range'])for(const b of document.querySelectorAll('[data-'+key+']')){
+ b.onclick=()=>{stop();for(const a of document.querySelectorAll('[data-'+key+']'))a.classList.toggle('active',a===b)
+ if(key==='mode')mode=b.dataset.mode
+ else range=b.dataset.range
+ draw()}
+}
+function draw(){
+ const image=imgs[mode==='reviewed'?'reviewed':'original']
+ if(!image?.naturalWidth)return
+ const show=mode==='reviewed'&&!!plan, active=Number(step.value)
+ const cell=D.cell_m,lo=D.lo.map(v=>(v-.5)*cell),hi=D.hi.map(v=>(v+.5)*cell)
+ let origin=avg(room.polygon),meters=Math.max(...room.polygon.map(p=>p[0]))-Math.min(...room.polygon.map(p=>p[0]))+3
+ origin[1]-=.47
+ if(range==='door'){origin=[center[0],center[1]+.12];meters=4.2}
+ if(range==='all'){origin=avg([lo,hi]);meters=Math.max(hi[0]-lo[0],(hi[1]-lo[1])*W/H)*1.02}
+ const scale=W/meters
+ const xy=p=>[W/2+scale*(p[0]-origin[0]),H/2-scale*(p[1]-origin[1])]
+ ctx.clearRect(0,0,W,H)
+ ctx.save()
+ ctx.translate(...xy(hi))
+ ctx.rotate(Math.PI/2)
+ ctx.imageSmoothingEnabled=false
+ ctx.drawImage(image,0,0,image.width*scale*cell,image.height*scale*cell)
+ ctx.restore()
+ function line(pts,color,w,dash=[]){
+  if(!pts.length)return
+  ctx.beginPath();ctx.lineWidth=w;ctx.strokeStyle=color;ctx.setLineDash(dash)
+  pts.map(xy).forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y))
+  ctx.stroke();ctx.setLineDash([])
+ }
+ function label(p,text,c='#17354a',dx=0,dy=0){
+  const [x,y]=xy(p)
+  ctx.font='bold 25px system-ui';ctx.textAlign='center';ctx.textBaseline='middle'
+  const w=ctx.measureText(text).width+25
+  ctx.fillStyle=c;ctx.fillRect(x+dx-w/2,y+dy-21,w,42)
+  ctx.fillStyle='white';ctx.fillText(text,x+dx,y+dy)
+ }
+ function point(p,c,r=10){
+  ctx.beginPath();ctx.arc(...xy(p),r,0,Math.PI*2);ctx.fillStyle=c;ctx.fill()
+  ctx.lineWidth=3;ctx.strokeStyle='white';ctx.stroke()
+ }
+ function mark(p,c){
+  const [x,y]=xy(p),d=cell*scale
+  ctx.fillStyle=c;ctx.fillRect(x-d/2,y-d/2,d,d)
+ }
+ if(mode==='reviewed'){
+  for(const p of D.changes)mark(p,'#efba49')
+  for(const p of plan?.dependent_cells||[])mark(p,'#d14a4f')
+ }
+ line(room.polygon.concat([room.polygon[0]]),'#71b6b2',3,[9,9])
+ if(mode==='closed')line(door,'#da5551',14)
+ if(range!=='all'){
+  for(const p of door)point(p,'#263b51',9)
+  if(mode!=='reviewed'){
+   point(D.reference_station,'#8c5358')
+   label(D.reference_station,'原站位','#85414b',-76,35)
+  }
+  if(mode==='closed')label(center,'禁止进门','#ad3937',0,-45)
+  if(range==='room')for(const [i,p] of D.seats.entries()){
+   point(p,'#17695d');label(p,i?'右侧座位':'左侧座位','#17695d',0,-40)
+  }
+ }
+ if(show){
+  line(D.approach,'#347aa7',6,[14,9])
+  const s=plan.stations
+  line(path,'#007762',8)
+  if(range!=='all'){
+   for(const a of D.seats)line([s['MEETING-L'],a],'#008676',5,[13,9])
+   point(s['MEETING-C'],'#007762');label(s['MEETING-C'],'C  门外','#006854',-106,10)
+   point(s['MEETING-L'],'#007762');label(s['MEETING-L'],'L / R  室内','#006854',-114,-30)
+   const pose=path[active], l=scale*D.half[0],b=scale*D.half[1]
+   ctx.save();ctx.translate(...xy(pose));ctx.rotate(-pose[2])
+   ctx.fillStyle='#164565b8';ctx.fillRect(-l,-b,2*l,2*b)
+   ctx.strokeStyle='#072d49';ctx.lineWidth=4;ctx.strokeRect(-l,-b,2*l,2*b)
+   ctx.fillStyle='#fff';ctx.beginPath();ctx.moveTo(.82*l,0);ctx.lineTo(.16*l,.43*b);ctx.lineTo(.16*l,-.43*b);ctx.fill()
+   ctx.restore()
+  }
+ }
+ if(range==='all'){
+  for(const [k,v] of Object.entries(D.layer.stations)){
+   if(k.startsWith('MEETING'))continue
+   point(v,'#005e5d')
+   label(v,({'CART-C':'小车','ROBOT-C':'机器人','EXT-A-C':'灭火器 A','EXT-B-C':'灭火器 B','EXT-C-C':'灭火器 C'})[k]||k,'#17354a',0,k==='EXT-B-C'?40:-40)
+  }
+  label(avg(room.polygon),'会议室','#006854')
+ }
+ const m=range==='all'?3:range==='door'?.5:1
+ ctx.fillStyle='#0a2239e0';ctx.fillRect(22,H-74,scale*m+120,50)
+ ctx.fillStyle='#fff';ctx.fillRect(37,H-52,scale*m,5)
+ ctx.font='22px system-ui';ctx.fillText(m+' m',82+scale*m,H-49)
+ get('note').textContent=mode==='original'?(D.original_found?'在原图上也找到了候选路线。':'同一套全机身扫掠检查，在原图上没找到穿门路线。'):mode==='closed'?'保留门外观察，室内人员待复核。':plan?'只有把标红的 '+plan.dependent_cells.length+' 个争议格按可通行处理，这条候选路线才能通过复核。':'开门假设下仍未找到路线。'
+ play.disabled=step.disabled=!show||range==='all'
+ get('where').textContent=play.disabled?'切换到开门局部图可查看姿态':'机身朝向 '+Math.round(path[active][2]*180/Math.PI)+'°'
+}
+</script>
+</html>

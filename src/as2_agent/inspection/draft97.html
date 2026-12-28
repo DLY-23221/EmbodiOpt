@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>笨笨 · 实验室巡检点</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;max-width:1500px;background:#101921;color:#f2f7fb;padding:22px 3vw;font:15px/1.55 system-ui,sans-serif}
+header,nav,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:19px}
+header{justify-content:space-between}small,.muted,footer{color:#abc1cd}b{color:#87e5cc}nav{margin:18px 0}
+button,select{font:inherit;cursor:pointer;padding:7px 12px;background:#243847;color:#dfeaf3;border:1px solid #395161;border-radius:7px}
+button:hover,select:hover{background:#364c5d}button.active,#save{background:#88e6cb;color:#102025;border-color:transparent;font-weight:600}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,33%);gap:18px}article,aside{background:#172631;border:1px solid #304350;border-radius:12px;padding:16px}
+article{display:flex;flex-direction:column;justify-content:center;gap:10px}
+canvas{display:block;width:100%;height:auto;object-fit:contain}#map{cursor:pointer}
+aside{display:flex;flex-direction:column;gap:12px}#frame{position:relative}#photo{width:100%;height:auto;border-radius:6px;display:block}#marks{position:absolute;inset:0}
+#facts p{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #304553;font-variant-numeric:tabular-nums}
+#hint{color:#ffe5a5}footer{padding:16px 0}#tools{margin-top:auto}#mode{max-width:100%}
+@media(max-width:850px){main{grid-template-columns:1fr}body{padding:14px}article,aside{padding:10px}}
+</style>
+<header><div><h1>笨笨 · 实验室巡检点</h1><small id="rev"></small></div><div class="row"><button id="undo">撤销</button><button id="save">导出草稿</button></div></header>
+<nav id="zones"></nav>
+<main>
+<article><canvas id="map" aria-label="二维实验室地图"></canvas>
+ <div class="muted">● 设备表面估计点　▲ 观察站位及朝向　虚线为视线　青绿色为底图净空达标区域</div>
+ <small>坐标单位为米　上方为 +X　左侧为 +Y　每格 5 厘米</small>
+</article>
+<aside>
+ <div class="row"><h2 id="title"></h2><b id="expected"></b></div>
+ <div id="frame"><img id="photo" alt="此处暂缺照片"><canvas id="marks" width="1920" height="1080"></canvas></div>
+ <div class="row"><span id="caption" class="muted"></span><button id="other">切换照片</button></div>
+ <p id="note"></p><div id="facts"></div>
+ <div id="tools"><div class="row"><select id="mode" aria-label="操作方式"></select><button id="clear">清空当前项</button></div>
+ <p id="hint"></p></div>
+</aside>
+</main>
+<footer>离线候选图 · 数量为巡检预期值。区域边界为人工估计，点位与门宽尚未现场核验。编辑后请导出保存，本页不会发送运动指令或修改正式地图。</footer>
+<script>
+const {layer,hi,cell,names:descriptions}=@DATA@
+const names={CART:"小车区",ROBOT:"机器人区","EXT-A":"灭火器 A","EXT-B":"灭火器 B","EXT-C":"灭火器 C",MEETING:"会议室"}
+const el=id=>document.getElementById(id), canvas=el('map'), ctx=canvas.getContext('2d'), bg=new Image()
+const colors=['#fcd475','#85cfff','#ff9183','#ecafff','#ffbd89','#b5f792'], keys=Object.keys(names), mode=el('mode')
+const scale=5, pix=([x,y])=>[(hi[1]+6.5-y/cell)*scale,(hi[0]+6.5-x/cell)*scale]
+const coords=p=>p?p.slice(0,2).map(v=>v.toFixed(2)).join(' , ')+' m':'待标注'
+const historyEdits=[]
+let selected='CART',pending=null,alternate=false
+el('rev').textContent='候选底图  /  '+layer.revision.slice(0,12)+'　·　仅供核对'
+function line(points,color,thick,close=false){
+ if(!points.length)return
+ ctx.beginPath()
+ for(const p of points)ctx.lineTo(...pix(p))
+ if(close){ctx.closePath();ctx.fillStyle=color+'32';ctx.fill()}
+ ctx.lineWidth=thick;ctx.strokeStyle=color;ctx.stroke()
+}
+function dot(p,c,r){
+ ctx.beginPath();ctx.arc(...pix(p),r,0,Math.PI*2);ctx.fillStyle=c;ctx.fill();ctx.strokeStyle='#0e1820';ctx.lineWidth=3;ctx.stroke()
+}
+function tag(text,x,y,color){
+ ctx.font='bold 34px sans-serif'
+ const w=ctx.measureText(text).width+30
+ x=Math.max(w/2+3,Math.min(x,canvas.width-w/2-3))
+ y=Math.max(32,Math.min(y,canvas.height-32))
+ ctx.fillStyle='#0c1722';ctx.fillRect(x-w/2,y-27,w,54)
+ ctx.fillStyle=color;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(text,x,y)
+}
+function draw(){
+ if(!bg.naturalWidth)return
+ ctx.imageSmoothingEnabled=false;ctx.drawImage(bg,0,0,canvas.width,canvas.height)
+ for(const [i,k] of keys.entries()){
+  const z=layer.zones[k],c=colors[i],active=k===selected,station=layer.stations[k+'-C']
+  line(z.polygon,c,active?7:3,true)
+  if(z.door?.length===2)line(z.door,'white',9)
+  if(active&&mode.value==='polygon')for(const pt of z.polygon)dot(pt,c,7)
+  if(active&&station){
+   ctx.setLineDash([12,12])
+   for(const mark of z.landmarks||[])if(mark.xy)line([station,mark.xy],c,3)
+   ctx.setLineDash([])
+  }
+  for(const mark of z.landmarks||[])if(mark.xy)dot(mark.xy,c,active?15:11)
+  if(station){
+   const [x,y]=pix(station)
+   ctx.save();ctx.translate(x,y);ctx.rotate(-station[2])
+   ctx.beginPath();ctx.moveTo(0,-30);ctx.lineTo(-17,17);ctx.lineTo(17,17);ctx.closePath()
+   ctx.fillStyle=c;ctx.fill();ctx.lineWidth=4;ctx.strokeStyle='#101921';ctx.stroke();ctx.restore()
+  }
+  if(z.polygon.length||station){
+   const center=z.polygon.length?z.polygon.reduce((p,v)=>p.map((n,j)=>n+v[j]/z.polygon.length),[0,0]):station
+   const [x,y]=pix(center)
+   const offset={'CART':[0,204],'ROBOT':[0,-112],'MEETING':[0,-80],'EXT-A':[0,78],'EXT-B':[130,0],'EXT-C':[168,0]}[k]
+   tag(names[k],x+offset[0],y+offset[1],c)
+  }
+ }
+ if(pending)dot(pending,'white',12)
+ line([[hi[0]*cell-.65,hi[1]*cell-.3],[hi[0]*cell-.65,hi[1]*cell-1.3]],'white',6)
+ tag('1 m',112,49,'white')
+}
+function details(){
+ const z=layer.zones[selected],station=layer.stations[selected+'-C']
+ el('title').textContent=names[selected]
+ el('expected').textContent=z.expected?'预期 '+z.expected+({CART:' 辆',ROBOT:' 台'}[selected]||' 具'):(selected==='MEETING'?'门 · 人员 · 照明':'')
+ el('note').textContent=z.note||''
+ el('other').hidden=!z.station_photo||z.station_photo===z.photo
+ const src=alternate?z.station_photo:z.photo
+ el('frame').hidden=!src
+ if(src)el('photo').src=src
+ el('caption').textContent=src?(alternate?'拍摄站位参考':'设备与门框取样位置'):''
+ const box=el('marks').getContext('2d');box.clearRect(0,0,1920,1080);box.lineWidth=6;box.strokeStyle='#00ffd0'
+ const facts=el('facts');facts.replaceChildren()
+ function row(k,v){const p=document.createElement('p'),n=document.createElement('span');n.textContent=v;p.append(k,n);facts.append(p)}
+ row('站位',coords(station))
+ if(station)row('拍摄朝向',Math.round(station[2]*180/Math.PI)+'°')
+ for(const m of z.landmarks||[]){
+  row(m.label+(m.manual?' · 手动':m.support<10?' · 弱支持':''),coords(m.xy))
+  if(!alternate&&m.box){const [x,y,u,v]=m.box;box.strokeRect(x,y,u-x,v-y)}
+ }
+ const hints={view:'点选地图上的设备或站位，查看对应照片。',pose:pending?'再点朝向目标。':'先点站位，再点朝向目标。',door:pending?'再点另一个门框端点。':'在会议室同一面墙上点选两个门框端点。',polygon:'依次点击边界顶点，重画前可清空当前项。'}
+ el('clear').disabled=mode.value==='view'
+ el('hint').textContent=hints[mode.value]||'点击地图修正该设备位置。'
+ draw()
+}
+function select(k){
+ selected=k;alternate=false;pending=null
+ for(const b of el('zones').children)b.classList.toggle('active',b.value===k)
+ mode.replaceChildren(new Option('浏览地图','view'),new Option('调整站位和方向','pose'),new Option('编辑区域边界','polygon'))
+ if(k==='MEETING')mode.add(new Option('调整门框','door'))
+ ;(layer.zones[k].landmarks||[]).forEach((p,i)=>mode.add(new Option('调整 '+p.label,String(i))))
+ details()
+}
+for(const [i,k] of keys.entries()){
+ const b=document.createElement('button');b.textContent=names[k];b.title=descriptions[k];b.value=k;b.style.borderColor=colors[i];b.onclick=()=>select(k);el('zones').append(b)
+}
+function remember(){historyEdits.push(JSON.stringify(layer));if(historyEdits.length>60)historyEdits.shift()}
+canvas.onclick=e=>{
+ const r=canvas.getBoundingClientRect(),x=(e.clientX-r.left)*canvas.width/r.width,y=(e.clientY-r.top)*canvas.height/r.height
+ const p=[hi[0]+6-Math.floor(y/scale),hi[1]+6-Math.floor(x/scale)].map(n=>Number((n*cell).toFixed(4)))
+ const z=layer.zones[selected],m=mode.value
+ if(m==='view'){
+  let best=Infinity,chosen=null
+  for(const k of keys){
+   const v=layer.zones[k]
+   for(const pt of [layer.stations[k+'-C'],...v.polygon,...(v.landmarks||[]).map(l=>l.xy)]){
+    if(!pt)continue
+    const [u,w]=pix(pt),dist=Math.hypot(u-x,w-y)
+    if(dist<best){best=dist;chosen=k}
+   }
+  }
+  if(chosen)select(chosen)
+  return
+ }
+ if(m==='pose'||m==='door'){
+  if(!pending){pending=p;details();return}
+  if(p[0]===pending[0]&&p[1]===pending[1])return
+  remember()
+  if(m==='pose')layer.stations[selected+'-C']=[...pending,Math.atan2(p[1]-pending[1],p[0]-pending[0])]
+  else z.door=[pending,p]
+  pending=null
+ }else{
+  remember()
+  if(m==='polygon'){z.polygon.push(p);if(z.door)z.door=[]}
+  else Object.assign(z.landmarks[Number(m)],{xy:p,manual:true})
+ }
+ details()
+}
+mode.onchange=()=>{pending=null;details()}
+el('other').onclick=()=>{alternate=!alternate;details()}
+el('clear').onclick=()=>{
+ if(mode.value==='view')return
+ remember();pending=null
+ const z=layer.zones[selected]
+ if(mode.value==='pose')delete layer.stations[selected+'-C']
+ else if(mode.value==='door')z.door=[]
+ else if(mode.value==='polygon'){z.polygon=[];if(z.door)z.door=[]}
+ else Object.assign(z.landmarks[Number(mode.value)],{xy:null,manual:true})
+ details()
+}
+el('undo').onclick=()=>{if(!pending&&historyEdits.length)Object.assign(layer,JSON.parse(historyEdits.pop()));pending=null;details()}
+el('save').onclick=()=>{
+ if(pending||Object.values(layer.zones).some(z=>z.polygon.length&&z.polygon.length<3))return alert('请完成标注或清空未完成项')
+ const a=document.createElement('a')
+ a.href=URL.createObjectURL(new Blob([JSON.stringify(layer,null,2)],{type:'application/json'}))
+ a.download='lab-draft.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+bg.onload=()=>{canvas.width=bg.width*scale;canvas.height=bg.height*scale;select('CART')}
+bg.src='data:image/png;base64,@PNG@'
+</script></html>

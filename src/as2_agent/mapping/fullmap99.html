@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>笨笨 · 实验室走查回放</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10161e;color:#e2ecee;font:16px/1.65 system-ui,sans-serif}
+main{max-width:1600px;margin:auto;padding:2vw}header,footer,nav{display:flex;gap:1em;align-items:center;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:1.4em}a{color:#63dbc6}
+section{display:grid;grid-template-columns:1.15fr 1fr;gap:18px;align-items:center}
+figure{position:relative;margin:0}img{display:block;width:100%}
+#map{cursor:crosshair}#marker{position:absolute;width:20px;height:20px;border-radius:50%;box-shadow:0 0 0 5px #ffffff36;
+background:#ffe381;border:3px solid #161c23;transform:translate(-50%,-50%);pointer-events:none}
+aside{background:#19232c;padding:1.2rem;border-radius:12px}
+#camera{background:#0a1017;aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden}
+button{font:inherit;background:#243543;color:white;border:1px solid #445663;padding:.3em .8em;border-radius:6px;cursor:pointer}
+input{flex:1;min-width:100px;accent-color:#54dfc9}small,footer{color:#aec0cc}#stat{font-variant-numeric:tabular-nums}
+@media(max-width:850px){section{grid-template-columns:1fr}}
+</style>
+<main>
+<header><h1>笨笨 · 实验室走查回放</h1><a href="global.ply">下载三维点云</a></header>
+<section>
+<figure><img id="map" src="route.png" alt="优化前后路径与结构点云"><span id="marker"></span></figure>
+<aside>
+<small>相机原图 · 仅在本机打开</small>
+<div id="camera"></div>
+<p id="stat"></p>
+<nav><button id="prev">上一帧</button><input aria-label="雷达帧" id="time" type="range" min="0" value="0"><button id="next">下一帧</button></nav>
+<p>点击轨迹附近查看照片。重复经过同一位置时，拖动滑块切换到另一次经过。</p>
+<small>黄色为当前机身位置，绿色为优化后轨迹，橙色为优化前轨迹，红圈为雷达断帧。相机按接收时刻配对，移动时可能有偏差。空白处的通行条件尚未核实。</small>
+</aside></section>
+<footer id="info"></footer>
+</main>
+<script>
+const data=__REPLAY__, frames=data.frames, get=id=>document.getElementById(id);
+const slider=get('time'), pic=get('camera'), marker=get('marker'), map=get('map');
+slider.max=frames.length-1;
+get('info').textContent='子图 '+data.maps+' 张 · 首尾复核'+(data.loop?'有支持':'待确认')+' · 雷达间断 '+data.gaps+' 处 · 当前图仅供离线分析';
+function show(index){
+  slider.value=index;
+  const [x,y,id,t,cam,px,py,deg]=frames[+slider.value];
+  marker.style.left=(100*x/data.width)+'%';
+  marker.style.top=(100*y/data.height)+'%';
+  get('stat').textContent='雷达帧 '+id+'　'+t.toFixed(1)+' 秒　位置 ('+px+', '+py+') m　朝向 '+deg+'°';
+  pic.replaceChildren();
+  if(cam && location.protocol==='file:'){
+    const img=new Image();
+    img.alt='相机帧 '+cam;
+    img.onerror=()=>pic.textContent='找不到本机原图';
+    img.src=data.camera+String(cam).padStart(9,'0')+'.jpg';
+    pic.appendChild(img);
+  }else pic.textContent=cam?'请用本机浏览器打开此文件':'60 毫秒内没有配对图像';
+}
+slider.oninput=()=>show(+slider.value);
+get('prev').onclick=()=>show(+slider.value-1);
+get('next').onclick=()=>show(+slider.value+1);
+map.onclick=e=>{
+  const box=map.getBoundingClientRect(),x=(e.clientX-box.left)*data.width/box.width,y=(e.clientY-box.top)*data.height/box.height;
+  let best=Infinity, n=0;
+  frames.forEach(([u,v],i)=>{const d=(x-u)**2+(y-v)**2;if(d<best){best=d;n=i;}});
+  show(n);
+};
+show(0);
+</script>
+</html>

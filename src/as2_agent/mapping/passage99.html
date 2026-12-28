@@ -1,0 +1,103 @@
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>笨笨 · 通道与重定位复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f6;color:#152532;font:15px/1.6 system-ui,sans-serif}
+main{max-width:1240px;margin:auto;padding:24px}header,.row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:17px}small,p{color:#526675}small{font-size:13px}
+header{margin-bottom:18px}b{color:#075f5c}.tag{color:#7c4610;background:#ffedcf;padding:5px 11px;border-radius:6px}
+#cols{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(350px,1fr);gap:20px}
+section{background:white;border:1px solid #dae3e7;border-radius:12px;padding:16px;margin-bottom:14px}
+canvas{width:100%;display:block;border-radius:7px;background:#15222f;margin:12px 0 8px}
+#map{cursor:pointer}button{font:inherit;font-size:14px;cursor:pointer;border-radius:6px;padding:5px 9px;color:#26414e;background:white;border:1px solid #c9d6dc}
+button[aria-pressed=true]{background:#095d5c;color:white;border-color:#095d5c}button:hover{border-color:#095d5c}
+#tabs,#queries{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 6px}
+#queries button{font-variant-numeric:tabular-nums;min-width:39px}
+i{display:inline-block;background:var(--c);border-radius:3px;width:10px;height:10px;margin-right:4px}
+#result{padding:5px 0;font-weight:600}#where{min-height:27px}a{color:#075e92}
+#remarks{margin-top:10px}#caption{color:#546777;font-size:13px}
+@media(max-width:820px){#cols{display:block}main{padding:12px}section{padding:12px}h1{font-size:21px}}
+</style>
+<main>
+<header><div><small>AS2　/　笨笨　·　第六阶段　/　2 cm 栅格</small><h1>实验室通道与重定位复核</h1></div><span class="tag">仅离线候选　·　未经实机通行验收</span></header>
+<div id="cols">
+<section><div class="row"><h2>实验室全图</h2><small>上方 +X　左侧 +Y　·　米</small></div>
+<canvas id="map" width="1300" height="1040"></canvas>
+<div class="row"><small><i style="--c:#d56f52"></i>占用　<i style="--c:#d9e7e1"></i>已观测地面　<i style="--c:#15222f"></i>未知</small>
+<small><i style="--c:#327ff0"></i>原流程候选　<i style="--c:#00b7a3"></i>三维复核新增</small></div>
+<p id="caption">点击地图中的圆点查看对应记录。橙框为选中截面。</p></section>
+<div>
+<section><div class="row"><h2>全机身扫掠</h2><small>机长 72 cm</small></div><div id="tabs"></div>
+<canvas id="detail" width="948" height="530"></canvas>
+<small id="legend"></small>
+<div id="result"></div><p id="reason"></p><p id="ends"></p></section>
+<section id="loc"><h2>跨次重定位</h2><p id="numbers"></p><div id="queries"></div><div id="where"></div><small>序号对应原始采集组。无实测坐标，候选数量不能代表定位准确率。</small></section>
+</div></div>
+<section><h2>结果适用范围</h2><p id="low"></p><p>开门状态由历史采集记录指定。全程净宽按同一方向计算，包含机头和机尾。未找到路线仅表示本次搜索的候选没有通过检查。</p>
+<div id="remarks" class="row"><small id="id"></small><a href="verification.json">查看完整复核记录</a></div></section>
+</main>
+<script>
+const D=__DATA__,get=id=>document.getElementById(id),photo=new Image(),loc=D.localization,rows=loc?.rows||[];
+let sel=0,q=rows.findIndex(r=>r.pose);
+const pt=(x,y)=>[D.shape[1]+D.origin[1]-50*y,D.shape[0]+D.origin[0]-50*x];
+function button(parent,text,n,fn){let b=document.createElement('button');b.textContent=text;b.onclick=()=>{fn(n);draw()};get(parent).append(b)}
+function mark(id,at){Array.from(get(id).children).forEach((b,i)=>b.setAttribute('aria-pressed',i===at))}
+function box(c,x,y,a,l,w,color,dash=false){
+ c.save();c.translate(...pt(x,y));c.rotate(-a-Math.PI/2);c.lineWidth=.65;c.strokeStyle=color;if(dash)c.setLineDash([2,1.5]);c.strokeRect(-25*l,-25*w,50*l,50*w);c.restore()
+}
+function path(c,leg){
+ if(!leg)return;let p=leg.poses;
+ c.strokeStyle='#006554';c.lineWidth=1.5;c.beginPath();p.forEach(r=>c.lineTo(...pt(...r)));c.stroke();
+ for(let k of [0,Math.floor(p.length/2),p.length-1])box(c,...p[k],.72,leg.width_m,'#006554')
+}
+let areas=[];
+function draw(){
+ if(!photo.naturalWidth)return;
+ mark('tabs',sel);mark('queries',q);
+ let r=D.sections[sel],s=r.cut,a=s.yaw_deg*Math.PI/180,p=pt(s.x_m,s.y_m),leg=r.normal||r.narrow;
+ let cv=get('map'),c=cv.getContext('2d'),w=cv.width,h=cv.height;
+ c.resetTransform();c.fillStyle='#15222f';c.fillRect(0,0,w,h);
+ let z=Math.min(w/photo.width,h/photo.height),ox=(w-z*photo.width)/2,oy=(h-z*photo.height)/2;
+ c.translate(ox,oy);c.scale(z,z);c.drawImage(photo,0,0);
+ for(let [i,{cut:t}] of D.sections.entries()){
+ let [x,y]=pt(t.x_m,t.y_m);c.strokeStyle=i===sel?'#ffba39':'#f8fafb';c.lineWidth=4;c.strokeRect(x-53,y-53,106,106);
+ c.font='bold 25px sans-serif';c.lineWidth=7;c.strokeStyle='#15222f';c.strokeText(t.name,x-53,y-65);c.fillStyle=i===sel?'#ffba39':'white';c.fillText(t.name,x-53,y-65)
+ }
+ areas=[];
+ for(let i of rows.map((_,i)=>i).sort((a,b)=>(a===q)-(b===q))){
+ let row=rows[i];if(!row.pose)continue;let [x,y]=pt(...row.pose),a=row.pose[2];areas.push([ox+x*z,oy+y*z,i]);
+ let color=row.reason==='BASELINE'?'#327ff0':'#00b7a3';c.fillStyle=color;c.lineWidth=i===q?5:2;c.strokeStyle=i===q?'white':'#15222f';
+ c.beginPath();c.arc(x,y,i===q?18:11,0,Math.PI*2);c.fill();c.stroke();
+ if(i===q){c.strokeStyle='white';c.beginPath();c.moveTo(x,y);c.lineTo(x-45*Math.sin(a),y-45*Math.cos(a));c.stroke()}
+ }
+ c.fillStyle='white';c.fillRect(22,photo.height-35,100,4);c.font='22px sans-serif';c.fillText('2 m',23,photo.height-46);
+ let dt=get('detail'),d=dt.getContext('2d'),scale=Math.min(dt.width/(50*(s.length_m+1.04)),dt.height/(50*(s.width_m+.12)));
+ d.resetTransform();d.clearRect(0,0,dt.width,dt.height);d.translate(dt.width/2,dt.height/2);d.scale(scale,scale);d.rotate(a+Math.PI/2);d.translate(-p[0],-p[1]);d.imageSmoothingEnabled=false;d.drawImage(photo,0,0);
+ box(d,s.x_m,s.y_m,a,s.length_m,s.width_m,'#c58a18',true);path(d,leg);
+ let blocked=r.door&&r.door!=='OPEN';
+ get('legend').textContent='左侧进入，右侧离开。实线框为机身，虚线为原截面。';
+ if(!leg&&!blocked&&r.ends){
+   const dx=Math.cos(a),dy=Math.sin(a),k=r.ends.offset_m;
+   for(let step of [-s.length_m/2,s.length_m/2]){
+     box(d,s.x_m+step*dx-k*dy,s.y_m+step*dy+k*dx,a,.72,.38,'#822b68')
+   }
+   get('legend').textContent='紫框为原 38 cm 直线的两端姿态，仅用于查看冲突。左侧为入口。'
+ }
+ get('result').textContent=blocked?'未确认开门，不生成穿门候选':(leg?'找到 '+Math.round(leg.width_m*100)+' cm 包络候选':'42 cm、38 cm 均未找到可行候选');
+ get('reason').textContent='全程直行净宽 '+(r.straight.width_m*100).toFixed(1)+' cm'+(r.door==='OPEN'?'，按采集时开门复核':'')+'。';
+ if(r.before)get('reason').append(' 修订前 '+(100*r.before.width_m).toFixed(1)+' cm。');
+ get('ends').textContent=r.ends&&!blocked?'原 38 cm 直线两端新增占用格，入口 '+r.ends.entry.occupied+'、出口 '+r.ends.exit.occupied+'。':'';
+ if(q>=0){let t=rows[q],where=get('where'),a=document.createElement('a');a.href=t.file;a.textContent='查看第 '+(q+1)+' 组';a.title=t.query;where.replaceChildren(a,'　'+(t.pose?(t.reason==='BASELINE'?'原流程':'三维复核')+'　('+t.pose[0].toFixed(2)+', '+t.pose[1].toFixed(2)+') m　'+(t.pose[2]*180/Math.PI).toFixed(1)+'°':'未确认位置'));
+ if(t.axis_review){let u=t.axis_review;where.append('。沿地图 '+u.axis_deg.toFixed(1)+'° 方向位置不确定。原位均分 '+u.base.toFixed(3)+'，沿此方向平移 25 cm 后为 '+u.along.map(n=>n.toFixed(3)).join('～')+'，垂直方向为 '+u.across.map(n=>n.toFixed(3)).join('～')+'。')}
+ }
+}
+get('map').onclick=e=>{let b=e.target.getBoundingClientRect(),x=(e.clientX-b.left)*1300/b.width,y=(e.clientY-b.top)*1040/b.height;let nearest=areas.map(([u,v,i])=>[Math.hypot(x-u,y-v),i]).sort((a,b)=>a[0]-b[0])[0];if(nearest&&nearest[0]<28){q=nearest[1];draw()}};
+D.sections.forEach((r,i)=>button('tabs',r.cut.name,i,k=>sel=k));
+if(loc){
+ get('numbers').textContent=loc.count+' 组三帧记录，原流程 '+loc.baseline+' 组，复核后 '+loc.candidates+' 组有候选。';
+ rows.forEach((r,i)=>button('queries',String(i+1).padStart(2,'0')+(r.pose?'':' ·'),i,k=>q=k))
+}else get('loc').hidden=true;
+if(D.manual99){get('low').textContent='人工修订候选图。已清除 '+D.manual99.changed+' 个占用格，共 '+D.manual99.area_m2+' m²。原始三维图和机器人地图未变。'}
+if(D.low_trial){let t=D.low_trial;get('low').textContent='近场校正仅用于对照。'+t.center_before+' 次中心冲突中有 '+t.center_affected+' 次符合假设，图中保留原占用。'}
+get('id').textContent='底图版本 '+D.revision.slice(0,16);photo.onload=draw;photo.src='ground.png'
+</script></html>

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>笨笨 · 实验室双层参考库</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:26px;max-width:1440px;background:#101820;color:#ebf0f6;font:16px/1.65 system-ui,sans-serif}
+header,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid #334452;padding-bottom:16px}
+h1,h2,p{margin:6px 0}h1{font-size:24px}h2{font-size:22px}small,p,footer{color:#afbfcd}strong{color:#6de2c5}i{font-style:normal;color:#ffc37e}
+button{color:inherit;font:inherit;background:#203040;border:1px solid #354959;padding:7px 14px;border-radius:9px;cursor:pointer}button:hover,button.active{border-color:#70deca;background:#143e40;color:#a3f6df}
+nav{margin:16px 0}section{border-radius:14px;border:1px solid #314251;background:#182430;padding:16px;min-width:0}
+main{display:grid;grid-template-columns:1.1fr 1fr;gap:16px}#tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
+#tiles button{padding:7px;text-align:left;font-size:14px}img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain;background:#0b1218;border-radius:6px}
+#tiles img{height:auto;margin-bottom:5px}svg{width:100%;max-height:54vh;display:block}svg g{cursor:pointer}svg g:hover circle{stroke:white}
+a{color:#96ccff;text-decoration:none}code{display:block;overflow-wrap:anywhere;background:#101820;padding:8px;color:#bbe1fa;border-radius:6px;font-size:14px}
+footer{margin-top:20px;font-size:14px}#caption{margin-top:8px}#status{margin:12px 0}
+@media(max-width:830px){body{padding:12px}main{grid-template-columns:1fr}button{padding:6px 9px}#tiles{grid-template-columns:repeat(2,1fr)}}
+</style>
+<header><div><strong>AS2　/　笨笨</strong><h1>实验室双层参考库</h1></div><nav id="tabs"></nav></header>
+<nav id="zones"></nav><h2 id="title"></h2><p id="goal"></p>
+<main><section><a id="open" target="_blank" rel="noopener"><img id="hero" alt="选中视角"></a><div id="caption"></div>
+<small id="note"></small><nav id="frames"></nav><p id="status"></p><div id="extra"></div></section>
+<section><svg id="map" aria-label="主图参考拍摄位置和朝向"></svg><p id="legend"></p><small>点击地图切换沿途参考。标记表示拍摄时的机身位置，箭头指向当时的朝向。设备本身的位置须另行测量。</small></section></main>
+<nav><strong id="count"></strong><span id="filters"></span></nav><div id="tiles"></div>
+<footer>本机资料 · 图片可点击放大。巡检候选单独保存，不计入重定位测试，不授权运动。原始照片可能包含人员，请勿公开上传。</footer>
+<script>
+const data=/*DATA*/;
+const $=id=>document.getElementById(id),pts=data.route.points;
+let zone='CART',idx=0,sub=0;
+function button(target,label,action,active=false){
+ const b=document.createElement('button');b.textContent=label;b.onclick=action;b.className=active?'active':'';$(target).append(b);return b
+}
+const route=pts.map(p=>({role:p.id<0?'主图 '+(-p.id-1):'补充 '+p.id,seq:p.id,images:p.available?['view'+p.id+'.jpg']:[],note:!p.available?'未找到原始照片':p.moving?'行进参考':'静止参考'}));
+function go(z,n=0){zone=z;idx=Math.max(0,n);sub=0;draw()}
+function coords(p){return 'X '+p[0].toFixed(2)+' m　Y '+p[1].toFixed(2)+' m　朝向 '+p[2].toFixed(1)+'°'}
+function draw(){
+ for(const id of ['tabs','zones','tiles','extra','frames'])$(id).replaceChildren();
+ button('tabs','沿途定位 · '+pts.length,()=>go(null),!zone);
+ button('tabs','巡检点位 · 6',()=>go('CART'),!!zone);
+ const site=data.zones[zone],rows=site?site.views:route,v=rows[idx];
+ if(site)for(const [z,s] of Object.entries(data.zones))button('zones',s.name,()=>go(z),zone===z);
+ $('title').textContent=site?site.name+'　'+zone:'沿途定位 · 融合主图';
+ $('goal').textContent=site?site.goal:'点击圆点查看主图采用的参考照片。相近方向连续拍摄的照片可能覆盖同一段路。';
+ const active=pts.find(p=>p.id===v?.seq),related=new Set(rows.map(r=>r.seq));
+ const [w,h]=data.route.size,svg=$('map');svg.setAttribute('viewBox','0 0 '+w+' '+h);
+ svg.innerHTML='<image href="route.png" width="'+w+'" height="'+h+'"/>';
+ for(const p of [...pts].sort((a,b)=>Number(a===active)-Number(b===active))){
+  const g=document.createElementNS('http://www.w3.org/2000/svg','g'),on=p===active,rel=related.has(p.id);
+  const color=on?'#ffca75':rel?'#58e5cd':'#91a5bb';
+  g.setAttribute('transform','translate('+p.x+' '+p.y+') rotate('+(-p.yaw)+') scale('+(on?1.65:rel?1:.72)+')');
+  g.innerHTML='<circle r="13" fill="'+color+'" stroke="#0b1521" stroke-width="3"/><path d="M-8 -14L0 -36L8 -14Z" fill="'+color+'" stroke="#102433"/>';
+  g.onclick=()=>{if(site&&rel)go(zone,rows.findIndex(r=>r.seq===p.id));else go(null,pts.indexOf(p))};svg.append(g)
+ }
+ const indirect=v?.reason==='LINKED_ONLY';
+ if(v?.pose&&!active){
+  const [x,y,a]=v.pose,[ox,oy]=data.route.origin,k=data.route.cell;
+  const g=document.createElementNS('http://www.w3.org/2000/svg','g');
+  g.setAttribute('transform','translate('+((oy-y/k)*3)+' '+((ox-x/k)*3)+') rotate('+(-a*180/Math.PI)+')');
+  g.setAttribute('stroke',indirect?'#ff884b':'#ffdf67');
+  g.innerHTML='<circle r="21" stroke-width="5" fill="#102433" '+(indirect?'stroke-dasharray="8 6"':'')+'/><path d="M0 7V-40M-10 -27L0 -40L10 -27" fill="none" stroke-width="5"/>';
+  g.setAttribute('pointer-events','none');svg.append(g);
+ }
+ $('legend').textContent=site?'青色为本点相关的沿途视角，灰色为其他沿途视角。'+(active?'黄色为所选照片的拍摄位置。':v?.pose?(indirect?'橙色虚线为间接推算位置。':'黄色圆环为直接匹配候选。'):'所选照片未绑定主图参考点。'):'青色为沿途参考，黄色为所选参考。';
+ $('hero').style.display=v?.images.length?'block':'none';$('open').removeAttribute('href');
+ if(v?.images.length){$('hero').src=v.images[sub];$('open').href=v.images[sub]}
+ $('caption').textContent=v?.role||'暂无照片';
+ $('note').textContent=v?.note||'';
+ if(v?.images.length>1)v.images.forEach((s,i)=>button('frames','帧 '+(i+1),()=>{sub=i;draw()},sub===i));
+ $('status').textContent=active?coords([...active.pos,active.yaw]):v?.pose?'候选位姿　'+coords([v.pose[0],v.pose[1],v.pose[2]*180/Math.PI]):'';
+ if(site){
+  const message=document.createElement('p');message.textContent=site.note||'补拍前确认点位及构图。';$('extra').append(message);
+  const info=document.createElement('i');info.textContent='补拍组数　'+['C','L','R'].map((s,i)=>[zone==='CART'?'正后方':'正面','左侧','右侧'][i]+' '+rows.filter(r=>r.side===s).length).join('　');$('extra').append(info);
+  const cmd=document.createElement('code');cmd.textContent='bash follow.sh --lab references --capture '+['C','L','R'].map(s=>zone+'-'+s).join(' ');$('extra').append(cmd);
+  const desc=document.createElement('small');desc.textContent='在项目目录执行。人工换位后按空格，每个角度采三帧。按 Q 结束。';$('extra').append(desc);
+ }
+ $('count').textContent=rows.length+(site?' 组照片 · 仅作观察参考':' 个沿途参考视角');
+ rows.forEach((r,i)=>{let b=button('tiles',r.role,()=>go(zone,i),i===idx);let img=document.createElement('img');img.loading='lazy';if(r.images.length)img.src=r.images[0];img.alt=r.role;b.prepend(img)})
+}
+draw()
+</script></html>

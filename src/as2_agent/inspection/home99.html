@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>固定返回点 · 笨笨巡检</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f5f6;color:#183344;margin:0;font:15px/1.6 system-ui,"Noto Sans CJK SC",sans-serif}
+main{max-width:1690px;margin:auto;padding:0 3vw 20px}
+header,.row,.tools,.legend,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{padding:21px 0 19px;justify-content:start}header svg{width:41px}header span{margin-left:auto}
+h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:.02em}h2{font-size:20px}h3{font-size:15px}
+small,footer,header span{font-size:13px;color:#637887}.layout{display:grid;grid-template-columns:minmax(0,1fr) 338px;gap:18px;align-items:start}
+section,aside{background:white;border:1px solid #d7e0e3;box-shadow:0 3px 9px #1b384008;border-radius:16px;overflow:hidden}
+.tools{padding:12px 17px;flex-wrap:wrap}.tools div{display:flex;gap:6px}
+button,input{font:inherit;accent-color:#057361}button{background:white;border:1px solid #ced9de;color:#214458;border-radius:8px;cursor:pointer;padding:6px 12px;font-size:14px}
+button:hover:not(:disabled),button[aria-pressed=true]{color:#076f61;background:#e3f3ef;border-color:#93c8bb}button:disabled{opacity:.46;cursor:default}
+#map{display:block;background:#eff1ee;width:100%;height:calc(100vh - 260px);min-height:410px;touch-action:none;cursor:crosshair;user-select:none}
+.legend{flex-wrap:wrap;justify-content:start;gap:8px 18px;font-size:13px;padding:12px 17px;color:#486272}.legend i{font-style:normal;font-size:15px}
+aside{padding:22px}aside p{font-size:14px;color:#526c79;margin:8px 0 16px}
+hr{height:1px;background:#e3e9eb;border:none;margin:19px 0}
+#view{display:block;width:100%;background:#edf1ef;margin:12px 0;border-radius:10px;aspect-ratio:1.92}
+input[type=range]{width:100%;margin:14px 0 0}#heading{font-variant-numeric:tabular-nums;color:#067965;font-weight:600}
+#status{margin:15px 0;padding:11px 13px;font-size:14px;color:#445e6b;background:#f2f5f8;border-radius:9px}
+#status[data-kind=ok]{background:#e6f6ef;color:#036955}#status[data-kind=err]{background:#fff2e6;color:#9d4312}
+#save{display:block;width:100%;color:white;background:#006c60;border:0;font-size:16px;font-weight:600;padding:12px}
+#save:hover:not(:disabled){background:#005348}#reset{border:none;color:#356683;padding:4px}
+footer{padding-top:13px;flex-wrap:wrap}label{cursor:pointer}
+@media(max-width:925px){.layout{grid-template-columns:1fr}#map{height:56vh;min-height:320px}header span{display:none}#view{max-height:220px}header{padding:13px 0}.tools{padding:10px}}
+</style>
+<main>
+<header><svg viewBox="0 0 44 44" aria-hidden="true"><rect x="1" y="1" width="42" height="42" rx="12" fill="#006c60"/><path d="M12 30 22 10 32 30 22 26Z" fill="white"/><path d="M17 34h10" stroke="white" stroke-width="2"/></svg>
+<div><h1>实验室语义地图</h1><small>笨笨　/　巡检设置</small></div><span>本机标注　·　不连接机器狗</span></header>
+<div class="layout">
+<section>
+<div class="tools"><div><button id="mark" aria-pressed="true">标注返回点</button><button id="pan" aria-pressed="false">平移</button></div>
+<div><button id="out" aria-label="缩小">−</button><button id="in" aria-label="放大">＋</button><button id="full">全图</button></div></div>
+<svg id="map" aria-label="实验室平面图，滚轮缩放，单击选点，拖动设置朝向" preserveAspectRatio="xMidYMid meet">
+<image id="base" href="/floor.png"/><g id="zones"></g><g id="route"></g><g id="marker"></g></svg>
+<div class="legend"><span><i style="color:#2e485e">■</i> 墙体与占用</span><span>□ 已知地面</span><span><i style="color:#c8d0d0">■</i> 未知</span><span><i style="color:#c27028">●</i> 目标参考点</span><span><i style="color:#067769">●</i> 观察点</span><span><i style="color:#1769be">➤</i> 返回点与机头</span></div>
+</section>
+<aside>
+<div class="row"><h2>固定返回点</h2><button id="reset">还原</button></div>
+<p>点击白色地面选点。返程时，笨笨进入蓝圈（半径 <span id="radius"></span> 厘米）后原地转向箭头。允许在虚线圈内（半径 <span id="settle"></span> 厘米）停稳，朝向误差不超过 <span id="tolerance"></span>°。</p>
+<div class="row"><h3>停靠预览</h3><small>局部放大</small></div>
+<svg id="view" viewBox="0 0 240 125"><g id="crop"><use href="#base"/><use href="#marker"/></g><text id="tip" x="120" y="67" text-anchor="middle" font-size="12" fill="#586e7c">选点后显示停靠方向</text></svg>
+<div class="row"><h3>停靠朝向</h3><span id="heading"></span></div>
+<input id="angle" type="range" min="-180" max="180" step="1" value="0" aria-label="机头朝向">
+<small>图右为 0°，顺时针为正</small>
+<hr><label><input type="checkbox" id="path" checked> 显示从小车拍照点返回的参考路线</label>
+<div role="status" id="status" aria-live="polite"></div>
+<button id="save" disabled>保存固定返回点</button>
+<p style="margin:12px 0 0">保存只更新本图的返回点。实际路线按返程时的位置和障碍物重新规划。</p>
+</aside></div>
+<footer><span id="revision"></span><span>滚轮缩放　·　按住 Shift 拖动平移　·　占用栅格 2 厘米</span></footer>
+</main>
+<script>
+'use strict'
+const D=__DATA__, $=k=>document.getElementById(k), map=$('map'),[W,H]=D.size,rad=Math.PI/180
+$('radius').textContent=Math.round(D.radius_m*100)
+$('settle').textContent=Math.round(D.settle_m*100)
+$('tolerance').textContent=Math.round(D.heading_deg)
+const c=Math.cos(rad*D.axes),s=Math.sin(rad*D.axes)
+const lab=(u,v)=>[D.anchor[0]+50*u,D.anchor[1]-50*v],px=([x,y])=>lab(c*x+s*y,c*y-s*x)
+const norm=a=>((a+540)%360)-180
+const labels={'CART':['小车区',10.7,-1.65],'ROBOT':['机器人区',.3,5.7],'MEETING':['会议室',-9.8,5.65],'EXT-A':['灭火器 A',11.9,5.65],'EXT-B':['灭火器 B',-2.2,-2.15],'EXT-C':['灭火器 C',-3.1,-11.5]}
+const points=xy=>xy.map(p=>px(p).join(',')).join(' ')
+let layers=''
+for(const [key,z] of Object.entries(D.zones)){
+ const [title,u,v]=labels[key],[tx,ty]=lab(u,v),[a,b]=px(D.stations[key+'-C'])
+ const [x,y]=px(z.polygon.reduce(([x,y],[u,v])=>[x+u/z.polygon.length,y+v/z.polygon.length],[0,0]))
+ layers+='<polygon points="'+points(z.polygon)+'" stroke="#067769" stroke-width="2.4" stroke-dasharray="9 5" fill="#078172" fill-opacity=".08"/>'
+ if(z.door)layers+='<polyline points="'+points(z.door)+'" fill="none" stroke="#b96725" stroke-width="6"/>'
+ for(const obj of z.landmarks){
+  const [a,b]=px(obj.xy)
+  layers+='<circle cx="'+a+'" cy="'+b+'" r="8" fill="#d07a28" stroke="white" stroke-width="2"/>'
+ }
+ layers+='<path d="M'+tx+' '+ty+' L'+x+' '+y+'" stroke="#347670" stroke-width="2"/><circle cx="'+a+'" cy="'+b+'" r="6" fill="#067769" stroke="white" stroke-width="2"/><rect x="'+(tx-74)+'" y="'+(ty-23)+'" width="148" height="46" rx="11" fill="#193e50"/><text x="'+tx+'" y="'+(ty+8)+'" text-anchor="middle" font-size="24" fill="white" font-weight="600">'+title+'</text>'
+}
+$('zones').innerHTML=layers+'<path d="M1140 1040v12h200v-12" fill="none" stroke="#244557" stroke-width="4"/><text x="1240" y="1032" text-anchor="middle" font-size="22" fill="#244557">4 米</text>'
+$('base').setAttribute('width',W);$('base').setAttribute('height',H)
+$('revision').textContent='第八阶段巡检图　·　版本 '+D.revision
+let current=null,stored=D.home?.pose,zoom=1,cx=W/2,cy=H/2,drag=null,pan=false,timer,id=0,busy=false
+function info(t,k=''){ $('status').textContent=t;$('status').dataset.kind=k }
+function draw(){
+ const [x,y,a]=current||[W/2,H/2,0]
+ $('crop').style.display=current?'':'none';$('tip').style.display=current?'none':''
+ $('view').setAttribute('viewBox',current?[x-120,y-62.5,240,125].join(' '):'0 0 240 125')
+ $('heading').textContent=current?Math.round(a)+'°':'—'
+ $('angle').disabled=!current||busy;$('angle').value=a
+ $('marker').innerHTML=current?'<g transform="translate('+x+' '+y+') rotate('+a+')"><circle r="'+(D.settle_m*50)+'" fill="none" stroke="#1768c4" stroke-dasharray="4 3" stroke-width="1.5"/><circle r="'+(D.radius_m*50)+'" fill="#2f81ee" fill-opacity=".22" stroke="#1768c4" stroke-width="2"/><circle r="3" fill="#1768c4" stroke="white" stroke-width="1"/><path d="M18 0H40M31 -8L40 0 31 8" fill="none" stroke="white" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 0H40M31 -8L40 0 31 8" fill="none" stroke="#1768c4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></g>':''
+}
+function scale(z,x=cx,y=cy){
+ const prev=zoom;zoom=Math.max(1,Math.min(8,z))
+ const w=W/zoom,h=H/zoom
+ cx=Math.max(w/2,Math.min(W-w/2,x+(cx-x)*prev/zoom));cy=Math.max(h/2,Math.min(H-h/2,y+(cy-y)*prev/zoom))
+ map.setAttribute('viewBox',[cx-w/2,cy-h/2,w,h].join(' '))
+}
+function invalidate(){id++;clearTimeout(timer);$('save').disabled=true;$('route').replaceChildren()}
+async function check(save=false,existing=false){
+ if(!current||busy)return
+ const request=++id;busy=save;$('reset').disabled=save;$('save').disabled=true;draw()
+ info(save?'正在保存…':'正在检查地面和路线…')
+ try{
+  const response=await fetch(save?'/save':'/check',{method:'POST',headers:{'Content-Type':'application/json','X-Map-Token':D.token},body:JSON.stringify({click:current,version:D.version})})
+  const r=await response.json()
+  if(request!==id)return
+  if(!response.ok){info(r.error||'此处不可用，请重新选点。','err');return}
+  if(save){stored=r.pose;D.version=r.version}
+  $('route').innerHTML='<polyline points="'+points(r.route)+'" fill="none" stroke="#1769be" stroke-dasharray="9 6" stroke-width="4" stroke-linecap="round"/>'
+  info((save||existing?'已保存。':'此处可停靠。')+'从小车拍照点约 '+r.metres.toFixed(2)+' 米。','ok')
+  $('save').disabled=save||existing
+ }catch(e){if(request===id)info('未连接本机标注服务，请重新打开页面。','err')}
+ finally{if(request===id){busy=false;$('reset').disabled=false;draw()}}
+}
+function restore(){
+ if(busy)return
+ invalidate();current=stored?[...px(stored),norm(D.axes-stored[2]/rad)]:null;draw()
+ if(stored)check(false,true);else info('尚未设置。请在左侧地图选择一个位置。')
+}
+function point(e){const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(map.getScreenCTM().inverse());return [p.x,p.y]}
+function mode(p){pan=p;map.style.cursor=p?'grab':'crosshair';$('pan').setAttribute('aria-pressed',p);$('mark').setAttribute('aria-pressed',!p)}
+$('mark').onclick=()=>mode(false);$('pan').onclick=()=>mode(true)
+$('in').onclick=()=>scale(zoom*1.5,...(current||[cx,cy]).slice(0,2));$('out').onclick=()=>scale(zoom/1.5);$('full').onclick=()=>scale(1)
+map.onwheel=e=>{e.preventDefault();scale(zoom*(e.deltaY<0?1.3:1/1.3),...point(e))}
+map.onpointerdown=e=>{
+ if(busy||e.button!==0||drag)return
+ const [x,y]=point(e),move=pan||e.shiftKey
+ if(!move&&(x<0||x>=W||y<0||y>=H))return
+ drag={x,y,move};map.setPointerCapture(e.pointerId)
+ if(!move){invalidate();current=[x,y,current?.[2]||0];draw();info('拖动调整方向，松开后检查位置。')}
+}
+map.onpointermove=e=>{
+ if(!drag)return
+ const [x,y]=point(e),dx=x-drag.x,dy=y-drag.y
+ if(drag.move){cx-=dx;cy-=dy;scale(zoom)}
+ else if(Math.hypot(dx,dy)>5/zoom){current[2]=Math.round(Math.atan2(dy,dx)/rad);draw()}
+}
+map.onpointerup=()=>{let d=drag;drag=null;if(d&&!d.move)check()}
+map.onpointercancel=()=>{drag=null;restore()}
+$('angle').oninput=e=>{if(current&&!busy){invalidate();current[2]=Number(e.target.value);draw();timer=setTimeout(()=>check(),180)}}
+$('path').onchange=e=>$('route').style.display=e.target.checked?'':'none'
+$('save').onclick=()=>check(true);$('reset').onclick=restore;scale(1);restore()
+</script></html>

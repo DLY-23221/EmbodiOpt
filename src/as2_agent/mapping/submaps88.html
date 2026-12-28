@@ -1,0 +1,95 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>笨笨 · 实验室观测地图</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:22px;max-width:1450px;background:#0e1821;color:#e5f3fa;font:16px/1.6 system-ui}
+main{display:grid;grid-template-columns: minmax(0,1fr) 350px;gap:20px}aside,section{background:#162733;border-radius:12px;padding:16px}
+header,b,a{color:#83e6d3}header{letter-spacing:.12em}h1{margin:3px 0 16px;font-size:25px}
+h2{font-size:18px;margin:16px 0 6px}small,p{color:#b3c8d5}p{margin:5px 0}label{padding-right:12px}
+a{display:inline-block;margin-right:12px}#edit{display:block;background:#81e1c8;color:#102933;text-align:center;padding:9px;border-radius:6px;text-decoration:none;margin:16px 0}
+canvas{display:block;width:100%;max-height:72vh;object-fit:contain}input[type=range]{width:100%}input{accent-color:#65dfbe}
+select{width:100%;padding:8px;background:#0e1821;color:#e1f2fc;border:1px solid #45616e;border-radius:6px}
+#review{font-variant-numeric:tabular-nums;color:#ffcc81} @media(max-width:800px){main{grid-template-columns:1fr}body{padding:9px}}
+</style>
+<header>AS2　/　笨笨　·　实验室</header>
+<h1>行走观测地图</h1>
+<main><section><label><input id="path" type="checkbox" checked>行走轨迹</label><label><input id="loop" type="checkbox" checked>回访位置</label>
+<label><input id="audit" type="checkbox" checked>通道复核</label><small>↑ +X　← +Y　栅格 5 cm</small>
+<canvas id="map"></canvas><input type="range" min="0" id="time"><p id="position"></p>
+<small>蓝色为地面观测，灰白为结构，橙色为风险观测，深色为未知。滑块只改变轨迹进度，底图始终显示累计观测。</small>
+<p>点击标记查看证据。粉色表示实走中心被占用，紫色表示净空不足，青色为已转入历史的占用，绿色为扫掠通过的窄通道候选。</p><p id="detail"></p></section>
+<aside><b id="summary"></b><p id="source"></p>
+<a id="edit" href="zones.html">标记设备与会议室区域</a>
+<h2>实走轨迹复核</h2><p id="counts"></p><p id="fusion"></p>
+<a href="review.json">冲突明细</a><a href="evidence.npz">各格证据</a>
+<h2>回环检验</h2><p id="count"></p><select id="pick"></select><p id="review"></p>
+<small>绿圈表示参与优化，灰圈表示未通过。橙色和白色圆点为选中回访的两次位置。回环残差反映约束吻合程度，不能代表实测定位精度。</small>
+<h2>分段与复核</h2><div id="parts"></div><p id="refs"></p>
+<p>本图用于离线核对和语义标注，未验证自动导航。未对齐的段单独保留。</p>
+<a href="current.png">栅格图</a><a href="track.png">轨迹图</a><a href="atlas.json">检验记录</a>
+</aside></main>
+<script>
+const d=/*DATA*/, el=id=>document.getElementById(id), c=el("map"),g=c.getContext("2d"),im=new Image(), slider=el("time"),pick=el("pick");
+const events=[],main=d.paths[0],xy=p=>[(d.hi[1]+6.5-p[3]/d.cell_m)*4,(d.hi[0]+6.5-p[2]/d.cell_m)*4];
+const stats=d.review, layer={PROTECTED:"保留占用或来源不明",STRUCTURE:"结构",HISTORY:"已转入历史",DROP:"下陷",RECHECK:"普通点群待复核",UNKNOWN:"未知地面",FLOOR:"实测地面"};
+el("counts").textContent=stats.total+" 个中心格中，常规净空通过 "+stats.wide+"，通道候选 "+stats.BRIDGE+"，净空不足 "+stats.MARGIN+"，占用或缺少地面 "+(stats.BLOCK+stats.UNKNOWN)+"。全图转入历史 "+d.overlay.history.length+" 格。";
+const checks=d.segments.filter(s=>!s.folder).flatMap(s=>s.visual||[]);
+const returns=checks.filter(t=>t.reason==="VERIFIED"&&t.travel_m>=5);
+el("fusion").textContent="采集算法 "+(d.detector||"未知")+"。视觉与雷达联合约束通过 "+checks.filter(t=>t.reason==="VERIFIED").length+" / "+checks.length+"，其中行程至少 5 米的回访 "+returns.length+" 组。";
+const at=([x,y])=>[(d.hi[1]+6.5-y)*4,(d.hi[0]+6.5-x)*4];
+const marks=d.overlay.marks.concat(d.overlay.history.map(t=>[t[0],t[1],"HISTORY",0,t]));
+c.onclick=e=>{
+ if(!el("audit").checked)return;
+ const box=c.getBoundingClientRect(),scale=Math.min(box.width/c.width,box.height/c.height);
+ const u=(e.clientX-box.left-box.width/2)/scale+c.width/2,v=(e.clientY-box.top-box.height/2)/scale+c.height/2;
+ let best=null,m=12/scale;
+ for(const item of marks){const [x,y]=at(item),q=Math.hypot(x-u,y-v);if(q<m){best=item;m=q}}
+ if(!best){el("detail").textContent="请点击带颜色的复核标记。";return}
+ const [x,y,k,r,[a,b,l,f,s,h,first,last,clean,t,moved]]=best;
+ el("detail").textContent="中心格 ("+x+", "+y+") · "+({MARGIN:"净空不足",BLOCK:"该格不可用",BRIDGE:"仅允许沿通道候选方向",HISTORY:"已转入历史",UNKNOWN:"未观测"}[k])+"。"+(r?"最近边界格中心相距 "+Math.round(100*r)+" 厘米。":"")+"证据格 ("+a+", "+b+") "+layer[l]+"。地面 "+f+" 帧，结构票 "+s+"，风险 "+h+" 帧。"+(h?"首末命中 "+first+"–"+last+"，后续地面复核 "+clean+" 帧。":"")+(t?"机身中心曾在第 "+t+" 帧接近该格。":"");
+};
+const reason={PRIMARY:"主图",ALIGNED:"已合并",NO_REFERENCE:"缺少参考",NO_CONSENSUS:"未能对齐",VERIFIED:"回环通过",ODOM_CONFLICT:"位移冲突",GRAPH_REJECTED:"图优化未通过",AMBIGUOUS_POSE:"存在多个位置",LOW_SCORE:"相似度不足",TOO_FEW_FEATURES:"结构点不足",LINEAR_GEOMETRY:"单一直线",CYCLE_CONFLICT:"双向结果不一致",AMBIGUOUS_SHIFT:"平移后仍相似"};
+for(const s of d.segments){
+ const p=document.createElement(s.folder?"a":"p");
+ p.textContent=(s.name==="."?"初始段":s.name)+" · "+s.observations+" 帧 · "+(reason[s.registration.reason]||s.registration.reason);
+ if(s.folder)p.href=s.folder+"/index.html";
+ el("parts").append(p);
+ if(!s.folder)for(const t of s.loops)events.push({...t,index:s.path_index||0});
+}
+el("summary").textContent=d.observations+" 帧观测 · 地面 "+d.area_m2+" m²";
+el("source").textContent="主段停稳关键帧 "+d.segments[0].keyframes+" 个。各段按有效行走观测数排序。";
+if(d.reference)el("refs").textContent=d.reference.references?"静止参考 "+d.reference.references+" 帧，行走参考 "+(d.reference.places91?.moving||0)+" 帧。末帧重定位"+(d.reference.consistent?"与图中估计位姿一致":"未通过一致性检查")+"。":"静止参考不足或未成功建库。";
+for(const s of d.segments)if(!s.folder)for(const t of s.visual||[])if(returns.includes(t))events.push({...t,index:s.path_index||0});
+events.sort((a,b)=>Number(b.reason==="VERIFIED")-Number(a.reason==="VERIFIED"));
+const laser=events.filter(t=>t.source!=="RGB_LIDAR");
+el("count").textContent="雷达回访 "+laser.filter(x=>x.reason==="VERIFIED").length+" / "+laser.length+"，另有视觉雷达联合回访 "+returns.length+" 组。";
+events.forEach((v,i)=>pick.add(new Option((v.source==="RGB_LIDAR"?"联合 ":"雷达 ")+v.seq.join(" ↔ ")+"　"+(reason[v.reason]||v.reason),i)));
+pick.hidden=!events.length;
+slider.max=main.length-1;slider.value=slider.max;
+function dot(p,r,color){g.beginPath();g.arc(...xy(p),r,0,Math.PI*2);g.strokeStyle=color;g.lineWidth=3;g.stroke()}
+function draw(){
+ if(!im.naturalWidth)return;
+ g.imageSmoothingEnabled=false;g.drawImage(im,0,0,c.width,c.height);
+ if(el("path").checked)d.paths.forEach((path,i)=>{
+  g.beginPath();for(let k=0;k<(i?path.length:+slider.value+1);k++)g.lineTo(...xy(path[k]));
+  g.strokeStyle="#ffe47b";g.lineWidth=3;g.stroke()
+ });
+ if(el("audit").checked){
+  g.fillStyle="#62fa95";
+  for(const line of d.overlay.channels)for(const pt of line){const [x,y]=at(pt);g.fillRect(x-2,y-2,4,4)}
+  for(const pt of marks){const [x,y]=at(pt);g.fillStyle=({MARGIN:"#c793ff",BLOCK:"#ff567b",BRIDGE:"#62fa95",HISTORY:"#00e6eb",UNKNOWN:"#ff567b"})[pt[2]];g.fillRect(x-2,y-2,4,4)}
+ }
+ const v=events[+pick.value];
+ if(v){
+  el("review").textContent="原轨迹相距 "+v.distance_m+" m，朝向差 "+v.angle_deg+"°。"+(v.after_m!=null?"约束残差 "+(v.before_m*100).toFixed(1)+" → "+(v.after_m*100).toFixed(1)+" cm。":"未参与位姿修正。");
+  if(v.submap91)el("review").textContent+=" 三维子图复核 · "+({INSUFFICIENT_OVERLAP:"重叠证据不足",FEW_VIEWS:"视角不足"}[v.submap91.reason]||reason[v.submap91.reason]||v.submap91.reason);
+  if(el("loop").checked){
+   for(const e of events)dot(d.paths[e.index][e.pair[0]],10,e.reason==="VERIFIED"?"#63f5a4":"#94a9b9");
+   dot(d.paths[v.index][v.pair[0]],19,"#ff9738");dot(d.paths[v.index][v.pair[1]],13,"#fff")
+  }
+ }
+ const p=main[slider.value];g.save();g.translate(...xy(p));g.rotate(-p[4]);g.beginPath();g.moveTo(0,-20);g.lineTo(12,12);g.lineTo(0,6);g.lineTo(-12,12);g.closePath();g.fillStyle="#66febc";g.fill();g.restore();
+ el("position").textContent="主段第 "+p[0]+" 帧　"+p[1].toFixed(1)+" 秒　X "+p[2].toFixed(2)+" m　Y "+p[3].toFixed(2)+" m"
+}
+document.querySelectorAll("input,select").forEach(a=>a.oninput=draw);
+im.onload=()=>{c.width=d.shape[1]*4;c.height=d.shape[0]*4;draw()};im.src="current.png";
+</script></html>

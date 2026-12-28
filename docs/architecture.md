@@ -1,0 +1,32 @@
+# 从指令到运动
+
+## 一次巡检如何执行
+
+以“检查小车数量，并返回固定点”为例。
+
+1. [启动器](../follow.sh) 选择对应的 Python 环境。控制台参数定义本轮可用的传感器、照片和运动权限。
+2. [Agent](../src/as2_agent/agent/runner.py) 处理一轮对话。通用工具格式见 [tools.py](../src/as2_agent/agent/tools.py)，找物与接近提示见 [prompts.py](../src/as2_agent/agent/prompts.py)。实验室工具另由 [lab85.agent_task](../src/as2_agent/inspection/lab85.py) 核对区域和返程意图。
+3. [巡检调度](../src/as2_agent/inspection/lab85.py) 将小车区解析为 `CART`，申请访问 `CART-C`。本轮需要返程时才调用 `return_home`。到站检查与返回共用站点执行器。
+4. [巡检底图](../src/as2_agent/inspection/patrol99.py) 提供场地区域和观察位姿。[站点执行](../src/as2_agent/inspection/station85.py) 处理起点定位、途中校正、路径更新、停稳和取景。会议室另有[穿门逻辑](../src/as2_agent/inspection/meeting85.py)。
+5. [本地识别](../src/as2_agent/inspection/inspect85.py) 处理到站图像。设备数量和登记值分开记录。[报告模块](../src/as2_agent/inspection/report85.py) 维护每次任务明细和每日 CSV。
+
+## 三种目标，共用执行链路
+
+| 任务 | 目标如何产生 | 关键模块 |
+| --- | --- | --- |
+| 跟随 | 用户确认的目标人物，随观测更新 | [描述跟随](../src/as2_agent/skills/follow_skill85.py) · [人物跟踪](../src/as2_agent/following/person53.py) · [跟随决策](../src/as2_agent/following/follow56.py) |
+| 主动找物 | 类别、颜色、参照物与实时检测候选 | [任务状态](../src/as2_agent/skills/mission78.py) · [目标解释](../src/as2_agent/skills/target82.py) · [物体测距](../src/as2_agent/skills/object79.py) |
+| 巡检和返回 | 语义地图中的固定目标与现场占用 | [站点访问](../src/as2_agent/inspection/station85.py) · [返程点](../src/as2_agent/inspection/home99.py) |
+
+执行时，[主循环](../src/as2_agent/app/preview50.py) 组织传感器数据、状态和控制复核。[局部规划器](../src/as2_agent/navigation/nav50.py) 与[机身轨迹检查](../src/as2_agent/navigation/lattice50.py) 处理候选运动。[运控监督](../src/as2_agent/app/drive56.py) 与[独立 SDK 进程](../src/as2_agent/app/sport56.py) 管理实际运动接口。模型没有任意速度或 shell 工具。
+
+## 地图与数据
+
+- [建图](../src/as2_agent/mapping/) 包括连续采集、GLIM 配准、三维和二维占据、地图清理及语义区域标注。
+- [重定位](../src/as2_agent/localization/) 包括雷达匹配、视觉参考、方向退化分析和位姿校正。站点执行器消费结果。
+- [近场感知](../src/as2_agent/perception/) 和 [core](../core/) 处理点云、地面、历史边界与反馈。离线地图和实时测量的用途见[地图说明](map70.md)。
+- [follow](../follow/) 保存共用视觉、选人和控制基础模块。[sdk](../sdk/) 与 [core](../core/) 保留隔离子进程依赖的文件布局。部分模块名保留数字后缀，便于对应旧轨迹字段和诊断日志。
+
+## 目录设计参考
+
+[OpenAI Agents SDK](https://github.com/openai/openai-agents-python) 将库源码、示例和测试分区。[LangGraph](https://github.com/langchain-ai/langgraph) 按职责分开工作流实现和示例。[LeRobot](https://github.com/huggingface/lerobot) 为机器人源码、脚本、文档和实验提供独立目录。本项目沿用这些组织方式，运行依赖仍由 AS2 设备接口和本地模型决定。
