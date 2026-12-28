@@ -1,22 +1,22 @@
-<p align="center"><strong>UNITREE AS2　 / 　LAB ROBOTICS</strong></p>
-<h1 align="center">AS2 Agent · 笨笨</h1>
+<h1 align="center">EmbodiOpt</h1>
 
-<p align="center">用一句中文安排实验室巡检、找物拍照和人员跟随。</p>
+<p align="center">基于真实执行轨迹优化技能的具身智能体框架</p>
 
 <p align="center">
-  <a href="https://github.com/DLY-23221/as2-agent/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>实机合辑</strong></a>　·　
+  <a href="https://github.com/DLY-23221/EmbodiOpt/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>实机合辑</strong></a>　·　
   <a href="#系统架构">系统架构</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="docs/agent.md">Agent</a>　·　
   <a href="docs/harness.md">Harness / MCP</a>　·　
+  <a href="docs/harness.md#自动更新绕行技能">技能优化</a>　·　
   <a href="docs/inspection.md">巡检</a>　·　
   <a href="docs/following.md">跟随</a>　·　
   <a href="docs/mapping99.md">建图</a>
 </p>
 
-![机器人区实拍，笨笨从展台侧面靠近，直到两台站立和一台坐着的机器人同时入镜。左侧曲线同步显示到观察点的估计距离。](docs/assets/patrol/robot.webp)
+![机器人区实拍，AS2 从展台侧面靠近，直到两台站立和一台坐着的机器人同时入镜。左侧曲线同步显示到观察点的估计距离。](docs/assets/patrol/robot.webp)
 
-<p align="center"><sub>第一视角 · 机器人区　｜　左侧曲线来自同一段导航日志，显示笨笨到预设观察点的估计距离。</sub></p>
+<p align="center"><sub>第一视角 · 机器人区　｜　左侧曲线来自同一段导航日志，显示 AS2 到预设观察点的估计距离。</sub></p>
 
 ## 实机巡检
 
@@ -26,24 +26,24 @@
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/assets/patrol/cart.webp" alt="笨笨经过坡道，转向并排停放的两辆小车" width="100%"><br><sub>绕过坡道后调整朝向，两辆小车同时入镜。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/cart.webp" alt="AS2 经过坡道，转向并排停放的两辆小车" width="100%"><br><sub>绕过坡道后调整朝向，两辆小车同时入镜。</sub></td>
     <td width="50%"><img src="docs/assets/patrol/ext-a.webp" alt="墙边转向，路锥和灭火器 A 进入画面" width="100%"><br><sub>沿墙转向，在路锥旁拍到灭火器。</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/assets/patrol/ext-b.webp" alt="笨笨调整机身朝向，露出立柱旁红箱边的灭火器 B" width="100%"><br><sub>红箱旁的瓶身清晰可见。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/ext-b.webp" alt="AS2 调整机身朝向，露出立柱旁红箱边的灭火器 B" width="100%"><br><sub>红箱旁的瓶身清晰可见。</sub></td>
     <td width="50%"><img src="docs/assets/patrol/ext-c.webp" alt="沿白墙接近白门旁的灭火器 C" width="100%"><br><sub>沿白墙靠近第三处点位，在白门旁停稳取景。</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/assets/patrol/meeting.webp" alt="笨笨通过打开的玻璃门，会议桌椅进入视野" width="100%"><br><sub>穿过玻璃门后，检查会议室是否有人，是否开灯。</sub></td>
+    <td width="50%"><img src="docs/assets/patrol/meeting.webp" alt="AS2 通过打开的玻璃门，会议桌椅进入视野" width="100%"><br><sub>穿过玻璃门后，检查会议室是否有人，是否开灯。</sub></td>
     <td width="50%"><img src="docs/assets/patrol/return.webp" alt="从小车区转身，开始向返回点移动" width="100%"><br><sub>从小车区转身，沿通道返程。</sub></td>
   </tr>
 </table>
 
 [查看人员跟随实拍](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示)　·　[查看巡检日报示例](examples/README.md#日报示例)　
 
-## 能交给笨笨的任务
+## 支持的任务
 
-笨笨运行在 Linux 控制电脑上。本地 Qwen3.5-4B 解析指令并选择工具，YOLO11s-seg 与 ReID 负责目标检测和跟踪。巡检和返程共用语义地图与站点导航，运动控制器结合实时雷达、里程计和全机身轨迹检查决定下一步动作。
+EmbodiOpt 在 Linux 控制电脑上运行，实机平台为宇树 AS2。本地 Qwen3.5-4B 解析指令并选择工具，YOLO11s-seg 与 ReID 负责目标检测和跟踪。巡检和返程共用语义地图与站点导航，运动控制器结合实时雷达、里程计和全机身轨迹检查决定下一步动作。
 
 | 任务 | 一句话示例 | 可查看的结果 |
 | --- | --- | --- |
@@ -126,9 +126,11 @@ bash follow.sh --agent '运行规划仿真'
 
 ## 系统架构
 
-![AS2 Agent 架构图，包括大模型、记忆系统、规划系统、工具与技能、执行与反馈系统](docs/assets/architecture.svg)
+![EmbodiOpt 架构图，包括大模型、记忆系统、规划系统、工具与技能、执行与反馈系统](docs/assets/architecture.svg)
 
-[查看执行流程](docs/architecture.md) · [放大架构图](docs/assets/architecture.svg)
+本地 Qwen3.5-4B 负责工具选择和绕行决策。启用云端复盘后，Qwen4-Max 根据历史轨迹摘要提出绕行规则修改建议。候选规则须通过本地训练题与独立验证题的对照测试才能发布，实机仍按最新雷达数据复核动作。
+
+[查看执行流程](docs/architecture.md) · [查看技能验证与回退](docs/harness.md#发布已评审的指定版本) · [放大架构图](docs/assets/architecture.svg)
 
 <details>
 <summary>代码目录</summary>

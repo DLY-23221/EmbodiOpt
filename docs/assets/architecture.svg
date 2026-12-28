@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 320" width="1000" height="320" role="img" aria-labelledby="title desc" lang="zh-CN">
-  <title id="title">AS2 Agent 五个核心模块</title>
+  <title id="title">EmbodiOpt 五个核心模块</title>
   <desc id="desc">记忆系统为大模型提供上下文。大模型选择工具与技能。原地观察直接执行，运动任务经过规划。执行结果反馈给规划系统并写入记忆。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">

@@ -1,4 +1,4 @@
-# 本地任务管理与 MCP
+# EmbodiOpt · 本地任务管理与 MCP
 
 `bash follow.sh --agent` 为每轮对话记录任务号。Harness 负责任务领取、状态更新和结果核对。MCP 客户端可复用同一批巡检、返程、找物、拍照和跟随技能。本机操作员选择运行方式。
 
@@ -52,7 +52,7 @@ bash follow.sh --harness status "$id"
   "mcpServers": {
     "as2": {
       "command": "bash",
-      "args": ["/path/to/as2-agent/follow.sh", "--mcp", "--lab-atlas", "/path/to/verified/patrol"]
+      "args": ["/path/to/EmbodiOpt/follow.sh", "--mcp", "--lab-atlas", "/path/to/verified/patrol"]
     }
   }
 }

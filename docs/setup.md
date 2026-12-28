@@ -1,4 +1,11 @@
-# 环境准备
+# EmbodiOpt 环境准备
+
+首次获取源码时运行以下命令。已有本地副本可直接进入原目录。
+
+```bash
+git clone https://github.com/DLY-23221/EmbodiOpt.git
+cd EmbodiOpt
+```
 
 项目以源码目录运行。启动器、模型、设备子进程和输出目录按仓库根目录解析路径。基础环境与本地大模型环境分开安装。
 

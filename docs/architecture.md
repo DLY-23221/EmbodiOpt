@@ -1,6 +1,6 @@
-# 从指令到运动
+# EmbodiOpt · 从指令到运动
 
-![AS2 Agent 的五个核心模块与反馈路径](assets/architecture.svg)
+![EmbodiOpt 的五个核心模块与反馈路径](assets/architecture.svg)
 
 ## 五个模块怎样协作
 

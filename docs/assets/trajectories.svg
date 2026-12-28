@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 308" width="1080" height="308" role="img" aria-labelledby="title desc">
-<title id="title">AS2 Agent · 三组离线规划轨迹</title>
+<title id="title">EmbodiOpt · 三组离线规划轨迹</title>
 <desc id="desc">转角跟随、窄缝绕行和后退绕障。绿色线为仿真轨迹，箭头为终止位姿，黄色圆点为目标。</desc>
 <defs>
   <pattern id="grid" width="34" height="34" patternUnits="userSpaceOnUse"><path d="M34 0H0V34" stroke="#284258" fill="none"/><circle r="1.7" fill="#547084"/></pattern>

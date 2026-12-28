@@ -1,4 +1,4 @@
-# AS2 本地 Agent
+# EmbodiOpt · 本地 Agent
 
 任务号、离线预演和 MCP 客户端配置见 [Harness 与 MCP](harness.md)。本地任务状态与模型的三轮对话记忆分开保存。
 
