@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from as2_agent.inspection.assets85 import ATLAS_STATIONS, ZONE_NAMES
+from as2_agent.inspection.assets85 import ATLAS_STATIONS, EXPECTED, ZONE_NAMES
 
 from as2_agent import ROOT
 if __name__ == "__main__":
@@ -31,6 +31,26 @@ HOME_RADIUS_M = .30
 HOME_FACE_RADIUS_M = HOME_RADIUS_M + .10
 HOME_HEADING_RAD = math.radians(10)
 ARRIVAL_RAD = .06
+EQUIPMENT_STATIONS = frozenset(zone+"-C" for zone in EXPECTED)
+EQUIPMENT_HEADING_RAD = math.radians(15)
+
+
+def heading_limit(station):
+    """Shared by the motion process and the per-photo report check."""
+    if station in EQUIPMENT_STATIONS:
+        return EQUIPMENT_HEADING_RAD
+    return HOME_HEADING_RAD if station=="HOME" else ARRIVAL_RAD
+
+
+def blocked_view(station, angle):
+    """A blocked pivot can yield a photo only if the taught bearing is in view."""
+    if station not in EQUIPMENT_STATIONS or not math.isfinite(angle):
+        return False
+    # Use the same central projection domain as depth43.project_pair. This
+    # tests a bearing only. The actual inventory must be visible in the photos.
+    from depth43 import RC,R2MAX
+    x,y,z=np.array([math.cos(angle),math.sin(angle),0.])@RC
+    return bool(z>0 and x*x+y*y<R2MAX*z*z)
 
 
 def arrival_radius(station, entry_m=None, *, atlas=False):

@@ -22,6 +22,11 @@ def log_near(diag):
     rows = diag.get("near18", ())
     if len(rows) <= 2048:
         return diag
+    if isinstance(rows,np.ndarray):
+        y=np.abs(rows[:,4])
+        roi=(rows[:,3]>=225)&(rows[:,3]<=475)&(y>=125)&(y<=325)
+        return dict(diag,near18=rows[:2048].tolist(),near18_truncated=True,
+                    echo_roi63=rows[roi].tolist())
     # Include both sides of each rounding boundary. These rows are for the
     # report only and must never turn a truncated scan into a complete one.
     roi = [p for p in rows if 225 <= p[3] <= 475 and 125 <= abs(p[4]) <= 325]

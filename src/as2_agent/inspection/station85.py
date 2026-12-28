@@ -19,7 +19,7 @@ from as2_agent.inspection.visit_scan85 import VisitScan
 from as2_agent.inspection.route_review85 import RouteReview
 from as2_agent.navigation.proof57 import mission_clear
 from as2_agent.navigation.recovery57 import Search,assess,yaw_path
-from as2_agent.inspection.pose85 import ARRIVAL_RAD, HOME_HEADING_RAD, arrival_radius, station_error
+from as2_agent.inspection.pose85 import EQUIPMENT_STATIONS, arrival_radius, blocked_view, heading_limit as station_heading, station_error
 from as2_agent.inspection.assets85 import POINT_GOALS, ZONE_NAMES
 
 TZ = timezone(timedelta(hours=8))
@@ -115,7 +115,7 @@ class PointVisit:
         self.pose_only=0
 
     def bind(self,pose,odom,epoch,stamp,goal,*,state_t=None):
-        self.registration.reset()
+        self.registration.restart(keep_cooldown=True)
         self.failed_approaches.clear()
         self.failed_departures.clear()
         self.origin=np.asarray(odom,float).copy()
@@ -510,10 +510,12 @@ class Station(Search):
         self.starts=starts
         self.multi=multi if operation=="teach-turn" else None
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="lab-route")
+        self.review_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="lab-localization")
         self.obstacles=VisitScan() if operation=="visit" else None
         self.motion_scene=None
         self.ready=self.settled=0
         self.settle_phase=None
+        self.blocked_photo=False
         self.route=self.future=self.outcome=self.last_pose=self.observed_pose=None
         self.phase="LOCATING"
         self.started=self.first_fix=None
@@ -536,6 +538,9 @@ class Station(Search):
         self.station_peak=0
         self.cart_fix=None
         self.wall_map=None
+        self.previous_floor85=self.stopped_floor85=None
+        self.rear_atlas85=None
+        self.advice=None
         self.point_visit=None
         self.door_view=None
         self.meeting=None
@@ -617,6 +622,7 @@ class Station(Search):
             if self.operation=="survey":
                 self.survey.finish()
         finally:
+            self.review_pool.shutdown(wait=True,cancel_futures=True)
             self.pool.shutdown(wait=True,cancel_futures=True)
 
     def observe(self,r,boxes,jpeg,*,masks=(),points=None,pedestrians=(),person_info=()):
@@ -664,6 +670,8 @@ class Station(Search):
         self.phase=diag["phase"]=phase
 
     def invalidate(self,*,keep_departures=False):
+        if self.advice is not None:
+            self.advice.reset()
         self.bypass=self.route=None
         self.pass_moving=False
         if self.meeting:
@@ -861,8 +869,25 @@ class Station(Search):
         print("行进中三帧穿门复核通过，沿已检查路线前往室内观察点。",flush=True)
         return target
 
+    def floor_fix85(self,r,g):
+        """Only a current, registered scan in this visit's atlas can transfer ground."""
+        point=self.point_visit
+        meta=g.diag.get("map47") or {}
+        return (self.wall_map is not None and self.cart_fix is not None
+                and point is not None and point.origin is not None and self.recovery is None
+                and not point.registration.ambiguous and not point.registration.relocate
+                and g.diag.get("registered") and not meta.get("reset")
+                and meta.get("epoch")==point.epoch
+                and point.stamp==r["stamp_ns"]==g.diag.get("scan_ns"))
+
     def capture(self,r,g,pose,diag,live=None):
-        if not self.wait_still(g,diag,"STATION_SETTLE"):
+        equipment=self.operation=="visit" and self.label in EQUIPMENT_STATIONS
+        if self.blocked_photo:
+            diag["blocked_view85"]=True
+        still=self.wait_still(g,diag,"STATION_SETTLE")
+        if equipment:
+            diag["equipment_frames85"]=len(self.samples)
+        if not still:
             return
         self.observed_pose=pose
         if self.operation=="teach":
@@ -886,6 +911,8 @@ class Station(Search):
                 if self.samples and r["t_s"]-self.samples[-1][0]<.25:
                     return
                 self.samples.append((r["t_s"],pose,*self.pair))
+                if equipment:
+                    diag["equipment_frames85"]=len(self.samples)
             if collect and room and not room.index:
                 room.approach.clear()
                 self.door_sample(g,pose,diag,live)
@@ -908,6 +935,13 @@ class Station(Search):
                         return self.hold(diag,"STATION_REPLAN")
                     print("会议室门口复核",room.state,"已取景",len(self.samples),"帧",flush=True)
                 self.outcome="EXTERIOR_ONLY" if room and not room.index else "OBSERVED"
+                if (self.outcome=="OBSERVED" and live is not None and self.floor_fix85(r,g)
+                        and hasattr(live,"floor_clock85")):
+                    from as2_agent.following.trail58 import stopped_floor
+                    self.stopped_floor85=stopped_floor(live,pose,g.diag["odom30"],live.floor_clock85,
+                                                       r["stamp_ns"],self.revision)
+                if equipment:
+                    print(f"{self.label} 已到达观察区，已停稳拍摄 3 帧，等待核对数量。",flush=True)
 
     def set_destination(self,target):
         self.invalidate()
@@ -931,8 +965,27 @@ class Station(Search):
             self.history.append([round(now,3),*pose])
         return True
 
+    def review_guard(self,yaw_rate):
+        """Keep each active manoeuvre in its original frame until it finishes."""
+        local=self.route80.local
+        if (self.meeting and self.meeting.index) or (self.door_view and self.door_view.lock
+                and (not self.meeting or self.meeting.anchor)):
+            return "DOOR"
+        if self.turn_recovery.active is not None:
+            return "RECOVERY"
+        if local.back is not None:
+            return "BACK"
+        if self.route80.side.anchor is not None:
+            return "SIDE"
+        if local.passage.narrow is not None:
+            return "NARROW"
+        if local.turn_start is not None or abs(yaw_rate)>.24:
+            return "TURN"
+        return None
+
     def begin_recovery(self,r,g,diag,cause):
         """Retain the station goal only. Never bridge a broken map transform."""
+        self.previous_floor85=None
         meta=g.diag.get("map47") or {}
         point=self.point_visit
         if self.recovery is None:
@@ -949,11 +1002,12 @@ class Station(Search):
         self.samples.clear()
         self.ready=self.settled=0
         self.settle_phase=self.turn_progress=None
+        self.blocked_photo=False
         self.last_pose=self.observed_pose=self.entry_m=None
         self.pass_checked=False
         if point is not None:
             point.origin=point.target=point.range_m=None
-            point.registration.reset()
+            point.registration.restart()
             point.portal=None
             self.turn_recovery.reset()
             if self.door_view is not None:
@@ -1101,6 +1155,8 @@ class Station(Search):
                 if point is not None and pose is not None:
                     point.bind(pose,odom,epoch,stamp,exterior_goal,state_t=g.diag.get("state_t"))
                     if self.first_fix is None:
+                        if self.previous_floor85:
+                            self.previous_floor85=dict(self.previous_floor85,start_odom=odom.tolist())
                         print("已锁定巡检起点。途中用里程计推算位置，后台用雷达校正，实时避障。",flush=True)
             diag["cart99"]=self.cart_fix.reason
             if self.cart_fix.last_check:
@@ -1160,34 +1216,39 @@ class Station(Search):
             self.recovery=None
         pose=self.last_pose
         door=self.door_view
+        if underway and point.registration.relocate:
+            return self.begin_recovery(r,g,diag,point.registration.relocate)
         if (underway and self.cart_fix.index is not None
-                and not (door and door.lock and (not self.meeting or self.meeting.anchor))
                 and self.cart_fix.reference is not None and not self.samples
-                and self.turn_recovery.active is None
-                and self.route80.local.back is None and self.route80.side.anchor is None
-                and self.route80.local.turn_start is None and self.route80.local.passage.narrow is None
-                and np.linalg.norm(g.twist[:2])<=self.route80.local.vmax+.05 and abs(g.twist[2])<=.24):
+                and np.isfinite(g.twist).all() and np.linalg.norm(g.twist[:2])<=self.route80.local.vmax+.05):
             reference=self.route if self.route is not None else self.turn_recovery
-            fit=point.registration.update(self.pool,self.cart_fix,reference,s,np.asarray(pose),
-                                          stamp,self.pair[1],diag)
-            if fit is not None and diag["alignment85"].get("wide"):
+            planes=((g.diag.get("evidence19") or {}).get("geometry42") or {}).get("planes") or ()
+            fit=point.registration.update(self.review_pool,self.cart_fix,reference,s,np.asarray(pose),
+                                          stamp,self.pair[1],diag,jpeg=self.pair[0],planes=planes,
+                                          guard=self.review_guard(g.twist[2]))
+            if point.registration.relocate:
+                return self.begin_recovery(r,g,diag,point.registration.relocate)
+            if fit is not None:
                 from as2_agent.inspection.semantic85 import in_room
+                check=diag["alignment85"]
+                scene=check.get("scene",{}).get("reason")=="MATCH"
                 if (in_room(self.cart_fix.reference[4],fit) or self.cart_fix.start_issue(fit)
-                        or not self.cart_fix.clear_pose(fit)):
-                    diag["alignment85"]["status"]="INVALID_FOOTPRINT"
-                else:
-                    self.corrections.append(dict(seq=r["seq"],method="OUTLINE_3D",**diag["alignment85"]))
+                        or (self.cart_fix.reference[2] is not None and not self.cart_fix.clear_pose(fit))):
+                    check["status"]="INVALID_FOOTPRINT"
+                    fit=None
+                elif check.get("wide"):
+                    method="SCENE_3D" if scene else "OUTLINE_3D"
+                    self.corrections.append(dict(seq=r["seq"],method=method,**check))
                     self.last_pose=fit.tolist()
                     point.bind(fit,g.diag["odom30"],epoch,stamp,exterior_goal,state_t=g.diag.get("state_t"))
                     self.set_destination(exterior_goal)
                     if door:
                         self.reset_door_view()
-                    print("附近固定结构和两帧三维点云确认定位偏差，重新规划。",
+                    print("沿途雷达校正",check.get("votes",2),"帧确认，重新规划。",
                           round(math.dist(pose[:2],fit[:2]),3),"米",flush=True)
                     return self.hold(diag,"STATION_REPLAN")
-                fit=None
             if fit is not None and self.record_pose(fit,now):
-                self.corrections.append(dict(seq=r["seq"],method="SCAN_3D",**diag["alignment85"]))
+                self.corrections.append(dict(seq=r["seq"],method="SCENE_3D" if scene else "SCAN_3D",**check))
                 pose=self.last_pose
                 if self.future is not None:
                     self.invalidate()
@@ -1244,6 +1305,7 @@ class Station(Search):
             # Entering the old photo radius often precedes the first view of
             # both jambs. Keep observing while turning, up to a verified lock.
             if ((self.entry_m is None or (room and not room.anchor and not self.samples))
+                    and not point.registration.ambiguous
                     and not translating and self.route80.local.back is None
                     and self.route80.side.anchor is None and getattr(self.route,"departure",None) is None
                     and door.observe(s,pose,stamp,g.diag if room else None)):
@@ -1293,7 +1355,7 @@ class Station(Search):
         exterior=bool(room and not room.index and room.anchor and door and door.lock)
         if door and door.lock and not exterior:
             angle=wrap(door.heading(pose)-pose[2])
-        heading_limit=HOME_HEADING_RAD if self.label=="HOME" else ARRIVAL_RAD
+        heading_limit=station_heading(self.label)
         if exterior:
             if (not translating and approach_area(door,pose)
                     and self.phase in ("ROUTE_WAIT_COLLISION","ROUTE_FINAL_SWEEP","ROUTE_BLOCKED")):
@@ -1347,8 +1409,15 @@ class Station(Search):
         finishing=(exterior and not room.realign and self.phase=="STATION_FACE"
                    and math.radians(5.)<abs(angle)<=heading_limit)
         adjust=room.adjustments if exterior and at_station else None
-        if at_station and not translating and not adjust and abs(angle)<=heading_limit and not finishing:
-            return self.capture(r,g,pose,diag,s)
+        if at_station and not translating and not adjust and not finishing:
+            # Once a blocked pivot has triggered a stopped burst, do not
+            # alternate between braking and turning as scan edges fluctuate.
+            if (self.blocked_photo and self.phase=="STATION_SETTLE"
+                    and blocked_view(self.label,angle)):
+                return self.capture(r,g,pose,diag,s)
+            if abs(angle)<=heading_limit:
+                return self.capture(r,g,pose,diag,s)
+        self.blocked_photo=False
         self.settled=0
         self.samples.clear()
         odom=np.asarray(g.diag["odom30"],float)
@@ -1367,6 +1436,15 @@ class Station(Search):
             if point is not None and self.turn_recovery.active:
                 self.invalidate()
             return self.hold(diag,"LIDAR_UNAVAILABLE")
+        # A reverse can be requested on any leg, including after the route
+        # has been discarded for the arrival turn. Query only on demand.
+        if self.floor_fix85(r,g):
+            from functools import partial
+            from as2_agent.following.trail58 import atlas_rear
+            atlas=self.route if getattr(self.route,"fine_grid",None) is not None else self.rear_atlas85
+            if atlas is not None:
+                scene.rear_floor85=partial(atlas_rear,measured,atlas,pose.copy(),odom.copy(),
+                                           r["stamp_ns"],self.revision,self.previous_floor85,epoch=epoch)
         if at_station or translating:
             bound=scene
             if not translating:
@@ -1374,6 +1452,9 @@ class Station(Search):
                 if point is not None and self.turn_recovery.fixed is not None:
                     # The first turn and all post-recovery turns use both maps.
                     scene=self.motion_scene=project_fixed(bound,pose,self.turn_recovery.fixed)
+            if point is not None and not translating and not adjust:
+                from as2_agent.navigation.nav50 import station_turn
+                angle=station_turn(scene,angle,diag,g.twist[2])
             arc=yaw_path(scene,angle)
             if translating or adjust or assess(scene,arc)!="CLEAR":
                 if finishing and not translating:
@@ -1386,8 +1467,17 @@ class Station(Search):
                                                aim=point.to_odom(door.centre) if door and door.lock
                                                and not adjust and (not exterior or room.realign) else None,
                                                entry_modes=adjust)
+                # A brake or a temporary interruption is not an exhausted
+                # recovery. Do not end the approach while a step is available.
+                detail=diag.get("turn_recovery85",{})
+                if (at_station and not translating and not adjust and not action
+                        and self.turn_recovery.active is None and not detail.get("waiting")
+                        and diag.get("phase")=="TURN_BLOCKED"
+                        and {"LEFT","RIGHT","BACKUP"}<=detail.get("checks",{}).keys()
+                        and blocked_view(self.label,angle)):
+                    self.blocked_photo=True
+                    return self.capture(r,g,pose,diag,measured)
                 if adjust:
-                    detail=diag.get("turn_recovery85",{})
                     mode=detail.get("direction")
                     diag["entry_adjust85"]=list(adjust)
                     if mode in adjust:
@@ -1445,6 +1535,13 @@ class Station(Search):
                 if not point.guide(self.route,np.asarray(pose),odom,scene=scene,now=now,via=via):
                     self.outcome="NO_ROUTE"
                     return None
+                if (point.registration.misses>=5 and point.portal is None and len(point.room)>=3
+                        and not point.registration.ambiguous and not point.registration.guard
+                        and departure is None):
+                    from as2_agent.inspection.route_evidence85 import false_corridor
+                    cells=(g.diag.get("evidence19") or {}).get("confirmed") or ()
+                    if false_corridor(point.room,pose,point.remaining,np.asarray(cells)*CELL):
+                        return self.begin_recovery(r,g,diag,"WALL_DISAGREEMENT")
                 if hasattr(self.route,"local_scene"):
                     scene=self.route.local_scene(scene,pose)
                 # A mapped wall or a closed-room polygon may veto a crossing.
@@ -1457,6 +1554,22 @@ class Station(Search):
                         point.avoid_endpoint(self.route,np.asarray(pose),odom,scene)
                     elif self.route80.local.back is None and self.route80.local.turn_start is None:
                         point.preview_bend(scene,odom,self.route80.local.prev)
+                if self.advice is not None:
+                    # Only ordinary travel between stations can accept a
+                    # detour. Never override a door, departure or active leg.
+                    local=self.route80.local
+                    if (departure is None and via is None and self.floor_fix85(r,g)
+                            and not (door and door.lock) and not (room and room.index)
+                            and not self.turn_recovery.active and local.back is None
+                            and self.route80.side.anchor is None and local.turn_start is None
+                            and local.passage.narrow is None and local.passage.world is None
+                            and local.door_turn is None and point.range_m>.85
+                            and getattr(scene,"marked_entry85",None) is None
+                            and (self.advice.active is not None or np.linalg.norm(g.twist)<=.04)):
+                        self.advice.guide(point,scene,odom,now,epoch,diag,
+                                          pose=pose,pair=self.pair,stamp=r["stamp_ns"])
+                    else:
+                        self.advice.reset()
                 r["mission78"].update(confirmed=True,range_m=point.range_m,
                                       target_odom_m=point.target.tolist(),
                                       dock_odom_m=point.destination.tolist(),epoch=epoch)
@@ -1535,6 +1648,10 @@ class Station(Search):
 
     def constrain(self,r,p):
         phase=r.get("seek57",{}).get("phase","NO_MAP")
+        if self.advice is not None:
+            reason=phase if phase!="APPROACH" else p.get("why")
+            self.advice.observe(r["t_s"],reason,(r.get("rear58") or {}).get("reason"),
+                                (r.get("path") or {}).get("twist"))
         if (self.meeting and self.meeting.realign and self.turn_recovery.active
                 and not p["valid"] and p.get("why") in ("TRAJECTORY_BLOCKED","PATH_BLOCKED")):
             # A rejected escape is no longer executing. Reassess the pivot
@@ -1571,6 +1688,7 @@ class Station(Search):
                         outcome=self.outcome or "INCOMPLETE",phase=self.phase,
                         samples=self.survey.count)
         return dict(kind=self.kind,station=self.label,operation=self.operation,revision=self.revision,
+                    advice85=self.advice.events if self.advice is not None else [],
                     obstacle_source="LIDAR" if self.operation=="visit" else None,
                     outcome=self.outcome or "INCOMPLETE",pose=self.observed_pose,
                     cart99=(dict(reason=self.cart_fix.reason,fixes=self.cart_fix.fixes,
@@ -1584,6 +1702,8 @@ class Station(Search):
                                  reviews=self.cart_fix.history) if self.cart_fix else None),
                     first_fix_s=self.first_fix,recovery85=self.recovery_log,
                     route=self.history,phase=self.phase,samples=len(self.samples),teach_view=self.teach_view,
+                    blocked_view85=self.blocked_photo,
+                    alignment85=self.point_visit.registration.stats.copy() if self.point_visit else None,
                     corrections85=self.corrections,room85=self.meeting.result() if self.meeting else None,
                     station_entry_m=self.entry_m,door85=self.door_view.lock if self.door_view else None,
                     cart_entry_m=self.entry_m if self.label=="CART-C" else None,
@@ -1601,3 +1721,6 @@ class Station(Search):
                     from as2_agent.inspection.meeting85 import ROOM
                     view=ROOM[i//3]
                 np.savez(f,jpeg=np.frombuffer(jpg,np.uint8),points=points,pose=pose,captured_at=at,stamp_ns=stamp,view=view)
+        if self.stopped_floor85 is not None and self.outcome=="OBSERVED":
+            import json
+            (self.sample_dir/"stopped_floor.json").write_text(json.dumps(self.stopped_floor85,allow_nan=False))

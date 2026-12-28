@@ -58,6 +58,12 @@ def cue(r, s):
         if job.get("kind")=="station" and not phase:
             phase=job.get("stage") or plan
         if job.get("kind")=="station" and phase!="PERSON_UNCERTAIN":
+            if phase=="STATION_SETTLE" and "equipment_frames85" in seek:
+                n=seek["equipment_frames85"]
+                action="等待停稳拍照" if not n else f"已拍摄 {n}/3 帧"
+                if seek.get("blocked_view85"):
+                    action="转向受阻，原地取景，"+action
+                return (f"{job['target']} / ARRIVED",f"已到达观察区，{action}。")
             turn=seek.get("turn_recovery85")
             if turn and phase=="TURN_BLOCKED":
                 checks=turn.get("checks") or {}

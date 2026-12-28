@@ -69,6 +69,23 @@ def _window(grid, lo, pose, cell, *, occupied=None):
     return points, solid[blocked], pad, cell
 
 
+def _side_escape(hits,axis,yaw,size):
+    """No new intersection, even in the original axes of a rotated atlas."""
+    # Each SAT gap is the max of two affine functions. A non-negative
+    # slope on an active axis proves the separation can never decrease.
+    c,s=math.cos(yaw),math.sin(yaw)
+    u,v=hits.T
+    sign=axis[1]
+    pad=.5*size*(abs(c)+abs(s))
+    x,y=c*u-s*v,s*u+c*v
+    gaps=np.column_stack((abs(u)-L-pad,abs(v)-B-pad,
+                          abs(x)-L*abs(c)-B*abs(s)-size/2,
+                          abs(y)-L*abs(s)-B*abs(c)-size/2))
+    slopes=np.column_stack((np.zeros(len(hits)),-sign*np.sign(v),
+                            sign*s*np.sign(x),-sign*c*np.sign(y)))
+    return ((gaps==gaps.max(axis=1,keepdims=True)) & (slopes>=0)).any(axis=1).all()
+
+
 def connections(snap, pose, safe, crossing, fine_grid, excluded=()):
     """Return measured source edges, or None for a normal start. Never snap the start."""
     pose = np.asarray(pose, float)
@@ -101,7 +118,8 @@ def connections(snap, pose, safe, crossing, fine_grid, excluded=()):
                                    L+abs(move[0])/2, B+abs(move[1])/2, size) <= 0.
                 hits = points[swept]
                 if (not solid[swept].all() or (hits @ axis >= -pad).any()
-                        or (axis[1] and (hits @ axis >= -.18).any())
+                        or (axis[1] and (hits @ axis >= -.18).any()
+                            and not _side_escape(hits,axis,pose[2],size))
                         or (separation(*(hits-end).T, pose[2], cell=size) <= 0.).any()):
                     clear = False
                     break

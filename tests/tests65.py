@@ -160,6 +160,41 @@ class PassageTests(unittest.TestCase):
         self.assertIsNone(connect(s,g,person))
         self.assertFalse(openings(scene(door()+[(1.,-.36,1.25,.36)]),person))
 
+    def test_station_u_turn_favours_open_side_and_mirrors(self):
+        for sign in (1.,-1.):
+            y=-sign*.60
+            s=scene([(.30,y-.05,.40,y+.05)])
+            out=Local(point_goal=True).decide(s,np.zeros(3),1.,np.array([-2.1,-sign*.11]),
+                    np.zeros(2),np.empty((0,2)),np.zeros(3))
+            self.assertEqual(out["mode"],"PIVOT")
+            self.assertGreater(sign*out["cmd"][2],0.)
+            self.assertEqual(out["turn_choice85"]["chosen"],"LEFT" if sign>0 else "RIGHT")
+
+    def test_station_does_not_reverse_a_swept_long_turn_at_pi(self):
+        for sign in (-1,1):
+            heading=sign*3.65
+            target=rot(heading)[:,0]*2.
+            path=np.array([[0.,0.,wrap(yaw)] for yaw in np.linspace(0.,heading,10)]
+                          +[[*target,wrap(heading)]])
+            with patch('as2_agent.navigation.nav50.direct_clear',return_value=False), patch('as2_agent.navigation.nav50.search',return_value=(path,"FOUND",14)):
+                out=Local(point_goal=True).decide(scene([]),np.zeros(3),1.,target,np.zeros(2),
+                                                 np.empty((0,2)),np.zeros(3),seq=1)
+            self.assertEqual(out["mode"],"PIVOT")
+            self.assertGreater(sign*out["cmd"][2],0.,out["heading_error"])
+
+    def test_station_replans_around_first_edge_after_rear_veto(self):
+        s=scene([(.45,.19,.52,.3)])
+        s.live60=True
+        s.rear=False
+        local=Local(point_goal=True)
+        path=np.array([[0.,0.,0.],[.10,0.,0.],[1.,0.,0.]])
+        with patch('as2_agent.navigation.nav50.search',return_value=(path,"FOUND",15)) as search:
+            for i in (1,2):
+                local.decide(s,np.zeros(3),float(i),np.array([2.55,0.]),np.zeros(2),
+                        np.empty((0,2)),np.zeros(3),seq=i,check_rear=lambda _:False)
+        self.assertTrue(search.call_args.kwargs["excluded"])
+        self.assertFalse(local.rejections.blocked(scene([])))
+
     def test_first_collision_reaches_mapped_retreat_only_if_supported(self):
         for allowed in (True,False):
             s = scene([(.45,.19,.52,.3)])

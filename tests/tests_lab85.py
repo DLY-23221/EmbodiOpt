@@ -397,6 +397,123 @@ class _VisitFixture:
                 for i in range(21)]
 
 
+def recovery_inputs():
+    from types import SimpleNamespace
+    from as2_agent.inspection.atlas_ui85 import PatrolLayer
+    import cv2
+    floor=np.ones((180,140),np.uint8)
+    wall=np.zeros_like(floor)
+    wall[72:110,49]=1
+    snap=SimpleNamespace(revision="lab",lo=[-90,-70],floor=floor,walls=wall,
+                         occupied=np.zeros_like(wall),data={"zones":{"MEETING":{"door":[]}}})
+    jpeg=cv2.imencode(".jpg",np.full((120,180,3),111,np.uint8))[1].tobytes()
+    return PatrolLayer(snap,[3.,0.]),jpeg
+
+
+class RecoveryAdviceTests(unittest.TestCase):
+    def setUp(self):
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice
+        from as2_agent.navigation.grid50 import Scene,N
+        from types import SimpleNamespace
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder=Path(tmp.name)
+        self.scene=Scene(np.zeros((N,N),bool),np.ones((N,N),bool))
+        atlas,self.jpeg=recovery_inputs()
+        self.advice=RecoveryAdvice(self.folder,"HOME",atlas)
+        self.point=SimpleNamespace(destination=np.array([3.,0.]),target=np.array([2.,0.]),range_m=2.,
+                                   goal_xy=np.array([3.,0.]),remaining=[[0.,0.],[2.,0.]])
+        self.diag={}
+
+    def block(self):
+        for i in range(26):
+            self.advice.observe(i*.1, "ROUTE_BLOCKED_ENTRY", "MAP_GAP", np.zeros(3))
+
+    def guide(self,t=2.6,epoch=1):
+        return self.advice.guide(self.point,self.scene,np.zeros(3),t,epoch,self.diag,
+                                 pose=np.zeros(3),pair=(self.jpeg,None,None,42),stamp=42)
+
+    def test_only_local_model_can_rank_current_passable_legs(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.assertFalse(self.guide(0.))
+        self.assertFalse(list(self.folder.iterdir()))
+        self.block()
+        self.assertFalse(self.guide())
+        model=Mock()
+        model.reply.return_value='{"choice":"LEFT"}'
+        answer(self.folder,model)
+        model.reply.assert_called_once()
+        self.assertEqual(len(model.reply.call_args.kwargs["images"]),3)
+        self.assertEqual(model.reply.call_args.kwargs["images"][2].size,(180,120))
+        self.assertNotIn("frames_b64",str(self.advice.events))
+        self.assertIn("MAP_GAP",str(model.reply.call_args))
+        self.assertTrue(self.guide(3.))
+        self.assertGreater(self.point.target[1],0.)
+        np.testing.assert_equal(self.point.destination,[3.,0.])
+        self.assertFalse(self.guide(3.1,epoch=2))
+
+    def test_stale_or_unlisted_advice_cannot_start_a_leg(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.assertFalse(self.guide())
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"BACKUP","speed":1}')))
+        self.assertFalse(self.guide(3.))
+        np.testing.assert_equal(self.point.target,[2.,0.])
+
+    def test_rescan_rejects_new_obstacle_and_outdated_response(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.guide()
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"LEFT"}')))
+        self.scene.hits=np.array([[.3,.19]])
+        self.assertFalse(self.guide(3.))
+        self.scene.hits=np.empty((0,2))
+        self.assertFalse(self.guide(3.1))
+        np.testing.assert_equal(self.point.target,[2.,0.])
+
+    def test_worker_handles_late_unavailable_and_superseded_requests(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.guide()
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"RIGHT"}')))
+        self.assertFalse(self.guide(30.))
+        self.assertEqual(self.diag["advice85"]["status"],"STALE")
+        self.block()
+        self.guide()
+        self.assertFalse(self.guide(3.))
+        answer(self.folder,Mock(reply=Mock(side_effect=RuntimeError("offline"))))
+        self.assertFalse(self.guide(4.))
+        self.assertEqual(self.diag["advice85"]["status"],"UNAVAILABLE")
+
+    def test_recovery_observes_actual_motion_and_remembers_failed_side(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.guide()
+        model=Mock(reply=Mock(return_value='{"choice":"LEFT"}'))
+        answer(self.folder,model)
+        self.assertTrue(self.guide(3.))
+        self.advice.guide(self.point,self.scene,np.array([.09,0.,.16]),3.3,1,self.diag,
+                          pose=np.array([.09,0.,.16]),pair=(self.jpeg,None,None,46),stamp=46)
+        self.advice.observe(3.4,"ROUTE_WAIT_COLLISION","REAR_RETURN",np.zeros(3))
+        self.guide(5.6)
+        job=json.loads((self.folder/"recovery_request.json").read_text())
+        self.assertNotIn("LEFT",job["options"])
+        self.assertEqual(job["memory"][-1]["net_m"],.09)
+        self.assertEqual(job["memory"][-1]["reason"],"ROUTE_WAIT_COLLISION")
+
+    def test_no_advice_with_wrong_camera_stamp(self):
+        self.block()
+        self.advice.guide(self.point,self.scene,np.zeros(3),2.6,1,self.diag,
+                          pose=np.zeros(3),pair=(self.jpeg,None,None,41),stamp=42)
+        self.assertFalse(list(self.folder.iterdir()))
+
+    def test_unknown_floor_offers_no_candidate(self):
+        from as2_agent.navigation.grid50 import Scene,N
+        self.scene=Scene(np.zeros((N,N),bool),np.zeros((N,N),bool))
+        self.block()
+        self.assertFalse(self.guide())
+        self.assertFalse(list(self.folder.iterdir()))
+
 class Visit(_VisitFixture,unittest.TestCase):
     def test_station_cue_before_first_map_and_when_scans_resume(self):
         from as2_agent.navigation.field56 import cue
@@ -826,6 +943,40 @@ class Visit(_VisitFixture,unittest.TestCase):
         self.assertEqual(h.row["rear58"]["reason"],"SUPPORTED")
         self.assertEqual(p["proof57"]["mission80"]["mode"],"backup")
 
+    def test_bound_start_can_use_ground_from_previous_station_without_changing_scene(self):
+        from as2_agent.following.trail58 import PROBE85
+        import time
+        self.plan_from_contact((4,0),[-1.,.5,0.])
+        plan=self.m.planner.side_effect
+        fine=(np.zeros((202,202),np.int8),np.array([-101,-101]))
+        self.m.planner=Mock(side_effect=lambda a,b,**kw:plan(a,b,start_grid=fine,**kw))
+        self.m.wall_map=Mock()
+        self.m.wall_map.reconcile.side_effect=lambda live,*args:live
+        self.m.revision="lab"
+        self.m.previous_floor85=dict(revision="lab",host=time.monotonic(),stamp=1,
+                    pose=[0.,0.,0.],odom=[0.,0.,0.],
+                    samples=np.column_stack((PROBE85*.05,np.ones(len(PROBE85)))).tolist())
+        h,step=self.point_actuator()
+        def blind(row,g):
+            h.recovery_scan(row,g)
+            row["map17"]["floor50"]=[c for c in row["map17"]["floor"] if c[0]>=0]
+            for key in ("rear","rear_brake63"):
+                row["path"]["map47"][key]=[]
+            row["strips57"]["rear"].update(points=0,clear=False)
+        for _ in range(28):
+            p=step([1.,.95],configure=blind)
+            if h.guard.last[0]<0:
+                break
+        self.assertLess(h.guard.last[0],0.,self.m.phase)
+        self.assertEqual(h.row["rear58"]["floor_source85"],"ATLAS_RECENT")
+        self.assertEqual(p["proof57"]["mission80"]["mode"],"backup")
+        self.assertFalse(h.row["rear58"]["direct"])
+        def veto(row,g):
+            blind(row,g)
+            row["strips57"]["rear"]["raw_ok58"]=False
+        step([1.,.95],configure=veto)
+        self.assertFalse(any(h.guard.last))
+
     def test_tight_start_side_uses_live_strip(self):
         self.plan_from_contact((0,4),[1.5,0.,0.])
         h,step=self.point_actuator()
@@ -1177,7 +1328,8 @@ class Visit(_VisitFixture,unittest.TestCase):
         # Rejoin towards the centre line until the photo area is reached.
         self.assertLess(abs(path[-1,1]),.5*np.max(np.abs(path[:,1])))
         self.assertLessEqual(np.linalg.norm(path[-1,:2]-[5.,0.]),.30)
-        self.assertLessEqual(abs(h.yaw),.06)
+        self.assertLessEqual(abs(h.yaw),math.radians(15))
+        self.assertFalse(h.m.result()["blocked_view85"])
         self.assertEqual(fix.register.call_count,1)
         self.m.planner.assert_called_once()
 
@@ -1333,6 +1485,81 @@ class Visit(_VisitFixture,unittest.TestCase):
         self.assertFalse(vote(self.forward_packets(xs,(.4,.45,.46,-.12,-.19))))
         self.assertFalse(vote(self.forward_packets((0.,.0294,.0545,.0745,.0736),
                                                     (.48,.52,.55,-.385,-.088)),.60))
+
+    def test_local_planner_only_receives_revalidated_qwen_hint(self):
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,answer
+        self.point_mode([2.,0.,0.])
+        self.m.wall_map=Mock()
+        self.m.wall_map.reconcile.side_effect=lambda live,*args:live
+        h,step=self.point_actuator()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            atlas,jpeg=recovery_inputs()
+            observe=self.m.observe
+            self.m.observe=lambda r,b,j,**kwargs:observe(r,b,jpeg,**kwargs)
+            self.m.advice=RecoveryAdvice(folder,"CART-C",atlas)
+            blocked=dict(mode="BLOCKED_ENTRY",cmd=[0.,0.,0.],attempt60=dict(phase="REAR_VETO"))
+            with patch.object(self.m.route80.local,"decide",return_value=blocked):
+                for _ in range(50):
+                    step()
+                    self.assertFalse(any(h.guard.last))
+                    if self.m.advice.pending:
+                        break
+            self.assertTrue(self.m.advice.pending,h.row["seek57"])
+            answer(folder,Mock(reply=Mock(return_value='{"choice":"RIGHT"}')))
+            for _ in range(8):
+                step()
+                if h.guard.last[2]:
+                    break
+            self.assertLess(h.guard.last[2],0.,h.row["seek57"])
+            self.assertEqual(h.row["seek57"]["recovery_choice85"],"RIGHT")
+            self.assertEqual(h.row["mission78"]["dock_odom_m"],[2.,0.])
+            self.assertEqual(self.m.result()["advice85"][-1]["status"],"SELECTED")
+
+    def test_station_route_reverse_after_handoff_with_blind_rear(self):
+        from types import SimpleNamespace
+        from path6 import MID
+        import time
+        self.point_mode([2.,0.,0.])
+        self.m.wall_map=Mock()
+        self.m.wall_map.reconcile.side_effect=lambda live,*args:live
+        self.m.revision="lab"
+        self.m.rear_atlas85=SimpleNamespace(distance=np.ones((120,120)),lo=np.array([-60,-60]),
+                    fine_grid=(np.zeros((300,300),np.int8),np.array([-150,-150])))
+        self.m.previous_floor85=dict(revision="lab",host=time.monotonic(),stamp=1,
+                    pose=[0.,.24,0.],odom=[0.,0.,0.],
+                    samples=[[x*.05,y*.05,1.] for x in range(-18,0) for y in range(-12,13)])
+        h,step=self.point_actuator()
+        def blind(row,g):
+            h.recovery_scan(row,g)
+            g.floor[:MID]=False
+            for key in ("floor","floor50"):
+                row["map17"][key]=[c for c in row["map17"].get(key,[]) if c[0]>=0]
+            row["path"]["map47"].update(rear=[],rear_brake63=[])
+            row["strips57"]["rear"].update(points=0,clear=False)
+        for _ in range(30):
+            p=step([.40,0.],blind)
+            if h.guard.last[0]<0:
+                break
+        self.assertLess(h.guard.last[0],0.,h.row.get("rear58"))
+        self.assertEqual(p["proof57"]["mission80"]["mode"],"backup")
+        self.assertEqual(h.row["rear58"]["floor_source85"],"ATLAS_RECENT")
+        self.assertEqual(h.row["rear58"]["atlas85"]["alignment_m"],.24)
+        def veto(row,g):
+            blind(row,g)
+            row["strips57"]["rear"]["raw_ok58"]=False
+        step([.40,0.],veto)
+        self.assertFalse(any(h.guard.last))
+
+    def test_station_u_turn_guard_uses_open_side(self):
+        self.point_mode([-2.1,-.11,0.])
+        h,step=self.point_actuator()
+        for _ in range(32):
+            step([.30,-.60])
+            if h.guard.last[2]:
+                break
+        self.assertGreater(h.guard.last[2],0.,h.row["seek57"])
+        self.assertEqual(h.row["nav50"]["turn_choice85"]["chosen"],"LEFT")
 
     def test_point_nose_blocked_reverse_replan_continue(self):
         fix=self.point_mode([2.,0.,0.])
@@ -1694,6 +1921,83 @@ class Visit(_VisitFixture,unittest.TestCase):
         np.testing.assert_allclose(pose,[5.,5.05,np.pi/2+.01],atol=1e-6)
         self.assertIsNone(visit.estimate(origin,9,500000001))
         self.assertIsNone(visit.estimate(origin,10,200000001))
+
+    def test_equipment_photo_accepts_15_degrees_and_keeps_still_requirement(self):
+        from as2_agent.inspection.lab85 import station_arrival
+        from as2_agent.inspection.assets85 import EXPECTED
+        from as2_agent.navigation.field56 import cue
+        for zone in EXPECTED:
+            with self.subTest(zone=zone):
+                self.xy=[0.,0.,0.]
+                # EXT-B was 20 cm from its reference and about 4.67 degrees off.
+                angle=-4.67 if zone=="EXT-B" else 15.
+                goal=[.20,0.,float(np.deg2rad(angle))]
+                self.m=self.station_class(settings(),zone+"-C","visit",goal,None)
+                self.addCleanup(self.m.close)
+                self.point_mode(goal)
+                waiting=0
+                for _ in range(32):
+                    p=self.point_tick()
+                    self.assertFalse(p["valid"])
+                    waiting+=self.m.phase=="STATION_SETTLE"
+                    if self.m.phase=="STATION_SETTLE":
+                        self.r["follow6"]=p
+                        heading,message=cue(self.r,{})
+                        self.assertIn("ARRIVED",heading)
+                        self.assertIn("已到达",message)
+                    if waiting<5:self.assertFalse(self.m.samples)
+                    if self.m.outcome:break
+                self.assertEqual(self.m.outcome,"OBSERVED",self.m.phase)
+                self.assertEqual(len(self.m.samples),3)
+                self.assertFalse(self.m.result().get("blocked_view85"))
+                frames=[dict(station=self.m.label,pose=pose,jpeg=jpeg,sensor_time=ns,
+                             captured_at=at,image=np.zeros((32,48,3),np.uint8))
+                        for _,pose,jpeg,_,at,ns in self.m.samples]
+                self.assertIsNotNone(station_arrival(frames,self.m.result(),goal,self.m.label))
+                frames[0]["pose"]=[0.,0.,float(np.deg2rad(angle+16))]
+                self.assertIsNone(station_arrival(frames,self.m.result(),goal,self.m.label))
+
+    def test_blocked_turn_can_use_the_current_device_view(self):
+        self.m.label="EXT-B-C"
+        self.point_mode([.20,0.,-.35])
+        with patch("as2_agent.inspection.station85.assess",return_value="OCCUPIED"), \
+                patch.object(self.m.turn_recovery,"step",wraps=self.m.turn_recovery.step) as escape:
+            for _ in range(30):
+                self.assertFalse(self.point_tick()["valid"])
+                if self.m.outcome:break
+        escape.assert_called_once()
+        self.assertEqual(self.m.outcome,"OBSERVED")
+        self.assertTrue(self.m.result()["blocked_view85"])
+        self.assertEqual(len(self.m.samples),3)
+
+    def test_blocked_device_turn_waits_for_recovery_check_before_side_view(self):
+        self.m.label="EXT-B-C"
+        self.point_mode([.20,0.,-.78])
+        def braking(planner,r,g,live,bound,pose,odom,diag,*args,**kwargs):
+            diag.update(phase="TURN_BLOCKED",turn_recovery85=dict(checks={},waiting="BRAKE"))
+        with patch("as2_agent.inspection.station85.assess",return_value="OCCUPIED"), \
+                patch.object(self.m.turn_recovery,"step",side_effect=braking):
+            for _ in range(25):
+                self.assertFalse(self.point_tick()["valid"])
+        self.assertEqual(self.m.phase,"TURN_BLOCKED")
+        self.assertFalse(self.m.samples)
+        self.assertIsNone(self.m.outcome)
+
+    def test_clear_turn_outside_photo_tolerance_still_aligns(self):
+        self.point_mode([.20,0.,float(np.deg2rad(15.1))])
+        for _ in range(14):p=self.point_tick()
+        self.assertEqual(self.m.phase,"STATION_FACE")
+        self.assertGreater(p["cmd"][2],0.)
+        self.assertFalse(self.m.samples)
+
+    def test_photo_angle_does_not_change_other_station_rules(self):
+        from as2_agent.inspection.pose85 import heading_limit,blocked_view
+        self.assertAlmostEqual(heading_limit("MEETING-C"),.06)
+        self.assertAlmostEqual(heading_limit("MEETING-L"),.06)
+        self.assertAlmostEqual(heading_limit("HOME"),np.deg2rad(10))
+        for station in ("MEETING-C","MEETING-L","HOME","ROBOT-L"):
+            self.assertFalse(blocked_view(station,.35))
+        self.assertFalse(blocked_view("CART-C",1.3))
 
     def test_cart_keeps_facing_through_turn_drift_and_counts_while_stopped(self):
         from as2_agent.inspection.lab85 import cart_arrival
@@ -2710,6 +3014,37 @@ class Runner(unittest.TestCase):
             home.assert_called_once_with(folder,data)
             self.assertIn("固定返回点",output.getvalue())
             self.assertNotIn("validation-cart.json",output.getvalue())
+
+    def test_station_private_floor_handoff_and_media_after_child_exit(self):
+        from as2_agent.inspection import lab85 as lab
+        from concurrent.futures import ThreadPoolExecutor
+        seen=[]
+        def child(cmd,**kwargs):
+            env=kwargs["env"]
+            tmp=Path(env["AS2_LAB_SCRATCH"])
+            token=cmd[cmd.index("--mission-id")+1]
+            self.assertEqual(env["AS2_REVIEW_EXPORT85"],token)
+            previous=tmp/"previous_floor.json"
+            seen.append(previous.read_bytes() if previous.exists() else None)
+            (tmp/"stopped_floor.json").write_bytes(b'{"revision":"lab"}')
+            folder=lab.ROOT/"runs"/("AS2_R6_63_mission_"+token)/"report"
+            folder.mkdir(parents=True)
+            result=dict(station="EXT-B-C",operation="visit",revision="lab",outcome="OBSERVED")
+            recording=dict(camera=12,interval_s=3.,review_export85=True,error=None)
+            (folder/"summary.json").write_text(json.dumps(dict(preview=False,mission78=result,recording66=recording)))
+            np.savez(tmp/"0.npz",jpeg=np.array([1],np.uint8),points=np.zeros((1,3)),
+                     pose=np.zeros(3),captured_at="today",stamp_ns=42)
+            return Mock(returncode=0)
+        with tempfile.TemporaryDirectory() as tmp,patch.object(lab,"ROOT",Path(tmp)), \
+             patch.object(sys.stdin,"isatty",return_value=True),patch.object(lab,"authorize",return_value="station_auto"), \
+             patch.object(lab,"_last_floor85",None),patch.object(lab.subprocess,"run",side_effect=child), \
+             patch.object(lab.cv2,"imdecode",return_value=np.zeros((2,2,3),np.uint8)),patch.object(lab,"_review_export") as export:
+            for domain in (0,0,1):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    lab.station_session(dict(revision="lab"),"EXT-B-C","visit","test",domain,live=True,
+                                        atlas=Path(tmp),auto_station=True,media=pool)
+            self.assertEqual(seen,[None,b'{"revision":"lab"}',None])
+            self.assertEqual(export.call_count,3)
 
     def test_station_exit_reports_cue_error_and_distinguishes_motion(self):
         from as2_agent.inspection import lab85 as lab

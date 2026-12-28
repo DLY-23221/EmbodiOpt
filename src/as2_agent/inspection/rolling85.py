@@ -38,8 +38,9 @@ def obstacle_points(scene, pose):
 class GoalGrid:
     """Eight-connected known floor with indivisible, already checked door edges."""
 
-    def __init__(self, distance, lo, links):
+    def __init__(self, distance, lo, links, equipment=None):
         self.distance, self.lo = distance, lo
+        self.equipment = equipment
         self.cells = np.argwhere(distance >= CLEARANCE).astype(np.int32)
         self.ids = np.full(distance.shape, -1, np.int32)
         count = len(self.cells)
@@ -121,9 +122,9 @@ class GoalGrid:
         room = self.distance if live is None else np.minimum(self.distance, live)
         # A recently rejected sweep influences ranking only. Never manufacture
         # a hard obstacle from an old command or a guessed point on the route.
-        preference = room
+        preference = room if self.equipment is None else np.minimum(room,self.equipment)
         if len(rejected):
-            preference = np.minimum(room, self.field(rejected))
+            preference = np.minimum(preference, self.field(rejected))
         ray = np.linspace(pose[:2], goal, 1 + math.ceil(2*math.dist(pose[:2],goal)/CELL))
         x, y = self.indices(ray).T
         def ray_min(grid):

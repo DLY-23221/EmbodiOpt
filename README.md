@@ -74,10 +74,12 @@ bash follow.sh --agent '运行规划仿真'
 | --- | --- | --- |
 | `bash follow.sh --lab status` | 查看本机已配置的底图和站位 | 无需连接 |
 | `.venv/bin/python examples/follow_sim.py corner` | 输出拐角跟随状态变化 | 无需连接 |
+| `.venv/bin/python examples/return_recovery.py` | 对比三种返程位置下的候选退距和转身空间 | 无需连接 |
 | `bash follow.sh --lab here CART` | 人工到达小车区后，按空格取景并计数 | 只读采集，保存图像 |
 | `bash follow.sh --preview --local-qwen` | 本地模型选人和跟随规划 | 只读预演 |
 | `bash follow.sh --agent --motion-preview` | 在已配置的巡检图上预演站点任务 | 只读预演 |
 
+遇到巡检途中绕行、返程卡在转向或后退被打断时，可按[巡检与返程排查指南](docs/recovery.md)核对规划器做出的选择。
 
 ## 系统结构
 

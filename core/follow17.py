@@ -195,7 +195,7 @@ class Perception:
             self.bank,
             self.fixed,
             0.10,
-            audit18="rgb",
+            audit18="rgb_array" if getattr(self,"array_audit",False) else "rgb",
             prepared=prepared,
             joint_mask=limb if self.filter_legs else None,
             collect32=True, rays=rays,

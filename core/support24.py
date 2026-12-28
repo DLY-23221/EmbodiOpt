@@ -115,7 +115,7 @@ def support(env, cfg, command, label, poses, floor_d, brake_test=None, missing=N
     # cannot establish missing ground behind the chassis. Never fill a missing cell.
     if env.weak[region].any():
         raw = env.diag.get("near18", [])
-        if not raw or env.diag.get("near18_truncated", True) or env.diag.get("near18_total") != len(raw):
+        if raw is None or not len(raw) or env.diag.get("near18_truncated", True) or env.diag.get("near18_total") != len(raw):
             return False
         items = [v for v in raw if v[10] & 2]
         cells = {tuple(v[8:10]) for v in items}

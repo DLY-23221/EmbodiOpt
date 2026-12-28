@@ -58,11 +58,11 @@ def upright(points):
     return solid
 
 
-def surfaces(points):
+def surfaces(points, *, tree=None):
     # Find a small sheet in any orientation, including a horizontal lip.
     # Require support along both tangent directions. A single scan streak
     # has only one. Keep the neighbours at the edges of a supported sheet.
-    xyz = points[:,:3].astype(float)
+    xyz = points[:,:3].astype(float) if tree is None else tree.data
     # A short part of a range ramp can look planar in a 1 cm neighbourhood.
     # Test the sheet over a wider patch before assigning it a footprint.
     solid = np.zeros(len(points),bool)
@@ -70,7 +70,9 @@ def surfaces(points):
     # the index, including the ends of a thin shelf or handle.
     x,y,z = np.floor_divide(xyz,16).astype(int).T
     _,centres = np.unique((x*256+y)*256+z,return_index=True)
-    distances,ids = cKDTree(xyz).query(xyz[centres],k=32,distance_upper_bound=35.)
+    if tree is None:
+        tree=cKDTree(xyz)
+    distances,ids = tree.query(xyz[centres],k=32,distance_upper_bound=35.)
     neighbours = ids[distances[:,-1]<35.]
     if len(neighbours):
         local = xyz[neighbours]
@@ -125,8 +127,8 @@ def front_streak(points, rays):
         return result
     # Veto posts, sheets and even sparse local planar or linear structure.
     # In particular a real pole can sit inside a fan of mixed returns.
-    solid = surfaces(p)
     tree = cKDTree(coords)
+    solid = surfaces(p,tree=tree)
     dist,neighbors = tree.query(coords,k=12,distance_upper_bound=32)
     patches = neighbors[dist[:,-1]<32]
     if len(patches):

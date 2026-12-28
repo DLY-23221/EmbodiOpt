@@ -75,6 +75,7 @@ class TargetRoute:
         if nav["mode"] not in ("SIDESTEP","PREPARE_SIDE"):
             self.side.anchor = None
         route = {k:nav[k] for k in ("mode","cmd","route","goal","result","aim62","expanded",
+                 "turn_choice85","excluded_edges67",
                  "attempt60","side63","leg_seq","completed_leg67","width56_m","curvature85",
                  "advance85","passage65","clearance85","brake63") if k in nav}
         if self.point_goal and nav.get("result") in ("NARROW_ARC","NARROW_STRAIGHT"):

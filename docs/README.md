@@ -6,6 +6,7 @@
 | 理解 Agent 调用 | [代码调用关系](architecture.md) → [自然语言指令与权限](agent.md) |
 | 跟随指定人员 | [跟随指南](following.md) → [控制参数与实验记录](operation.md) |
 | 实验室巡检 | [建图与回环](mapping99.md) → [区域配置、站点访问和报告](inspection.md) |
+| 返程时无法转身 | [检查候选退距和中断原因](recovery.md) → [离线示例](../examples/return_recovery.py) |
 | 排查障碍与地图 | [场地地图及墙角诊断](map70.md) → [控制与回放](operation.md) |
 | 参与维护 | [贡献说明](../CONTRIBUTING.md) → [第三方来源](sources.md) |
 

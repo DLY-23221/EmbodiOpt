@@ -214,6 +214,22 @@ class _Snapshot:
         return cv2.distanceTransform(np.pad(self.navigation_floor(crossing), 1),
                                      cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1] * CELL
 
+    def equipment_room(self,goal):
+        """Distance to other open equipment zones, for ranking only."""
+        destination={station.rsplit("-",1)[0] for station,pose in self.data["stations"].items()
+                     if math.dist(goal,pose[:2])<1.e-6}
+        mask=np.ones_like(self.floor)
+        for key,zone in self.data["zones"].items():
+            if key in destination or zone["access"]!="open" or not zone["polygon"]:
+                continue
+            polygon=np.rint(np.asarray(zone["polygon"])/CELL-self.lo).astype(np.int32)
+            cv2.fillPoly(mask,[polygon[:,::-1].copy()],0)
+        if mask.all():
+            return None
+        # Keep a positive value inside the polygon. Zero is unknown in
+        # the local cost overlay. No change to occupancy or swept links.
+        return np.maximum(CELL,cv2.distanceTransform(mask,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)*CELL)
+
 
 def load(folder: Path) -> dict:
     folder = Path(folder)
@@ -246,7 +262,13 @@ def _smooth_route(path, distance, preference, lo):
         room=np.interp(s,arc,preference[tuple(cells(xy).T)])
         # Keep the cost-based detour, including any failed approach. The
         # hard floor check below is independent of this smoothing tolerance.
-        desired=np.maximum(CLEARANCE,np.minimum(PREFERRED-2*CELL,room-CELL))
+        desired=np.minimum(PREFERRED-2*CELL,room-CELL)
+
+        def invalid(ij):
+            # When starting inside an equipment polygon the preferred
+            # distance may be zero. The physical clearance still applies.
+            idx=tuple(ij.T)
+            return (distance[idx]<CLEARANCE)|(preference[idx]<desired)
 
         def blur(sigma):
             # Odd reflection preserves endpoint position and a sloping tangent.
@@ -261,7 +283,7 @@ def _smooth_route(path, distance, preference, lo):
             ij=cells(curve)
             if np.any(ij<0) or np.any(ij>=distance.shape):
                 return xy
-            bad=preference[tuple(ij.T)]<desired
+            bad=invalid(ij)
             if not bad.any():
                 break
             # Reduce the radius only near an obstruction. Smoothly blend
@@ -272,7 +294,7 @@ def _smooth_route(path, distance, preference, lo):
         ij=cells(curve)
         if (np.any(ij<0) or np.any(ij>=distance.shape)
                 or np.any(np.abs(np.diff(ij,axis=0))>1)
-                or np.any(preference[tuple(ij.T)]<desired)):
+                or invalid(ij).any()):
             return xy
         # Each segment spans at most one cell per axis. Check both possible
         # diagonal neighbours as well, including unknown floor and room walls.
@@ -546,9 +568,10 @@ def project_fixed(live,pose,fixed):
 class StationRoute(list):
     """A* guidance plus its floor clearance grid, retained for one visit only."""
     def __init__(self, path, distance, lo, *, occupied=None, preference=None, departure=None,
-                 alternatives=(), links=None):
+                 alternatives=(), links=None, equipment=None, fine_grid=None):
         super().__init__(path)
         self.distance=distance
+        self.fine_grid=fine_grid
         self.preference=distance if preference is None else preference
         self.lo=lo
         self.xy=np.asarray(path,float)
@@ -560,15 +583,16 @@ class StationRoute(list):
         self.alternatives=alternatives
         self.receding=departure.receding(self.fixed) if departure is not None else None
         self.grid=None
+        self.equipment=equipment
         if links is not None and departure is None:
             # Build topology once in the planning worker, never on a sensor callback.
             from as2_agent.inspection.rolling85 import GoalGrid
-            self.grid=GoalGrid(distance,lo,links)
+            self.grid=GoalGrid(distance,lo,links,equipment)
 
     def rolling_path(self,pose,goal,scene,rejected,side,avoided=()):
         from as2_agent.inspection.rolling85 import GoalGrid
         if self.grid is None:
-            self.grid=GoalGrid(self.distance,self.lo,{})
+            self.grid=GoalGrid(self.distance,self.lo,{},self.equipment)
         return self.grid.solve(pose,goal,scene,rejected,side,avoided)
 
     def local_scene(self,live,pose):
@@ -721,13 +745,14 @@ def plan(folder, start_pose, goal_pose, *, expected_revision=None, rolling=False
     links=bridges(snap.navigation_floor(crossing),snap.walls|snap.occupied,distance,CLEARANCE)
     # Temporary failed approaches affect ranking and lookahead only. They
     # cannot create walls, change the known floor or disable narrow bridges.
-    preference=distance
+    equipment=snap.equipment_room(goal)
+    preference=distance if equipment is None else np.minimum(distance,equipment)
     if len(avoid):
         marks=np.ones(distance.shape,np.uint8)
         for xy in avoid:
             marks[snap.index(_numbers(xy,2))]=0
         failed=cv2.distanceTransform(marks,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)*CELL
-        preference=np.minimum(distance,np.maximum(failed,CLEARANCE))
+        preference=np.minimum(preference,np.maximum(failed,CLEARANCE))
     weights=1.+clearance_cost(preference)
     cost, parent, queue = {}, {}, []
     # Run one multi-source search. The measured first leg is part of its
@@ -757,7 +782,7 @@ def plan(folder, start_pose, goal_pose, *, expected_revision=None, rolling=False
                 suffix=_smooth_route([prefix[-1], *reversed(route)],distance,preference,snap.lo)
                 path=prefix[:-1]+suffix
             return (StationRoute(path,distance,snap.lo,occupied=snap.walls|snap.occupied,links=links,
-                                 preference=preference,departure=leg,
+                                 preference=preference,departure=leg,equipment=equipment,fine_grid=start_grid,
                                  alternatives=tuple(other.mode for other in roots.values() if other is not leg))
                     if rolling else path)
         x, y = point

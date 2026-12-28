@@ -524,6 +524,9 @@ class Map:
             bulk=self.bulk,
         )
         scene.history63 = scene.body_mask(history)
+        # Read only during this scan. The next update shifts this buffer.
+        scene.floor_times85 = self.previous_floor
+        scene.floor_clock85 = t
         scene.revoked70 = np.isfinite(self.revoked) & ~history
         scene.current70 = new
         structural_hit = occ & (self.wall_only != 0) & ~elevated

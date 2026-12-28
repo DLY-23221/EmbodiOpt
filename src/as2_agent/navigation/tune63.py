@@ -78,6 +78,7 @@ def station_speed(distance, width, maximum):
 
 REVERSE_SPEED = 0.45
 REVERSE_DISTANCE = 0.20
+REVERSE_SHORT_PROBE = 0.22  # Maximum rear proof for an in-zone correction.
 # Same straight stopping model as follow17.LIMIT, without importing numpy
 # in the isolated SDK process. Round the map probe up to whole centimetres.
 REVERSE_LATENCY = 0.40

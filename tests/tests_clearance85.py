@@ -430,6 +430,7 @@ class StationWidths(_VisitFixture, unittest.TestCase):
             for _ in range(12):
                 p=self.tick(False,raw=raw)
                 self.m.pool.submit(lambda:None).result(timeout=2)
+                self.m.review_pool.submit(lambda:None).result(timeout=2)
                 statuses.append(self.r["seek57"].get("alignment85",{}).get("status"))
                 self.assertTrue(p['valid'],p['why'])
         self.assertEqual(fix.register.call_count,1)
@@ -924,9 +925,117 @@ class FaceStation(_VisitFixture, unittest.TestCase):
             if self.m.outcome:
                 break
         self.assertEqual(len(legs),1,self.m.phase)
-        self.assertAlmostEqual(h.xy[0],-.20,delta=.012)
+        self.assertAlmostEqual(h.xy[0],-.10,delta=.012)
         self.assertEqual(self.m.outcome,'RETURNED')
         self.assertFalse(self.m.samples)
+
+    def test_home_short_reverse_then_turn_instead_of_leaving_return_zone(self):
+        # The saved goal is 23 cm away. A 20 cm retreat would put it 42.5 cm away.
+        self.m.label="HOME"
+        self.point_mode([.217,-.079,-.736])
+        self.m.turn_recovery.fixed=np.empty((0,2))
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        legs=set()
+        turned=False
+        for _ in range(130):
+            packet=step([.45,0.])
+            if h.guard.last[0]<0:
+                proof=packet["proof57"]
+                legs.add(proof["leg_seq"])
+                self.assertLessEqual(proof["remaining"],.10)
+                self.assertAlmostEqual(h.guard.reverse_limit_m,.10)
+                self.assertLessEqual(packet["reach"],.12)
+                self.assertLessEqual(packet["reach"],proof["trail58"]["required_m"])
+                self.assertFalse(turned)
+            if h.guard.last[2]<0:
+                turned=True
+                self.assertAlmostEqual(h.xy[0],-.10,delta=.012)
+            self.assertLessEqual(np.linalg.norm(h.xy-[.217,-.079]),.40)
+            if self.m.outcome:
+                break
+        self.assertEqual(len(legs),1)
+        self.assertTrue(turned)
+        self.assertEqual(self.m.outcome,"RETURNED")
+        self.assertFalse(self.m.planner.called)
+
+    def test_home_needs_longer_retreat_if_short_pivot_still_hits_map(self):
+        self.m.label="HOME"
+        self.point_mode([.19,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[.35,.25]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        selected=[]
+        for _ in range(145):
+            step([.35,.25])
+            status=h.row["seek57"].get("turn_recovery85",{})
+            if "distance_m" in status:
+                selected.append(status["distance_m"])
+            if self.m.outcome:
+                break
+        self.assertEqual(selected,[.15])
+        self.assertAlmostEqual(h.xy[0],-.15,delta=.012)
+        self.assertEqual(self.m.outcome,"RETURNED")
+
+    def test_home_short_retreat_keeps_rear_veto(self):
+        self.m.label="HOME"
+        self.point_mode([.217,-.079,-.736])
+        self.m.turn_recovery.fixed=np.array([[-.56,0.]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(18):
+            self.assertFalse(step([.45,0.])["valid"])
+        self.assertEqual(h.row["seek57"]["turn_recovery85"]["checks"]["BACKUP"],"MAP_OCCUPIED")
+        self.assertIsNone(self.m.turn_recovery.retreat)
+        self.assertFalse(any(h.guard.last))
+
+    def test_home_short_retreat_brake_keeps_original_limit(self):
+        self.m.label="HOME"
+        self.point_mode([.217,-.079,-.736])
+        self.m.turn_recovery.fixed=np.empty((0,2))
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(30):
+            step([.45,0.])
+            if h.xy[0]<-.015:
+                break
+        self.assertLess(h.xy[0],-.015)
+        origin=self.m.turn_recovery.retreat[2]
+        def brake(row,world):
+            h.recovery_scan(row,world)
+            world.twist=row["path"]["twist"]=[0.,0.,.8]
+        self.assertFalse(step([.45,0.],configure=brake)["valid"])
+        self.assertFalse(any(h.guard.last))
+        self.assertEqual(self.m.turn_recovery.retreat[2],origin)
+        for _ in range(110):
+            step([.45,0.])
+            self.assertGreaterEqual(h.xy[0],-.105)
+            if self.m.outcome:
+                break
+        self.assertEqual(self.m.outcome,"RETURNED")
+
+    def test_home_tight_fit_stays_inside_radius_including_braking(self):
+        from as2_agent.inspection.turn_recovery85 import TurnRecovery
+        live=scene([])
+        live.hits=np.array([[.45,0.]])
+        # 7.5 cm would fit at rest but its braking reserve would leave the zone.
+        status={}
+        length=TurnRecovery.home_retreat(live,-.74,np.zeros(3),np.array([.32,0.]),.4,status)
+        self.assertEqual(length,.05)
+        rows=status["reverse_candidates"]
+        self.assertEqual(rows[0]["result"],"TIGHT")
+        self.assertTrue(all(c["result"]=="OUTSIDE_STATION" for c in rows[1:]))
+
+    def test_home_never_backs_out_of_zone_if_no_clear_turn_inside(self):
+        self.m.label="HOME"
+        self.point_mode([.29,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[.25,.25]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        for _ in range(16):
+            self.assertFalse(step([.25,.25])["valid"])
+        self.assertIsNone(self.m.turn_recovery.retreat)
+        self.assertFalse(any(h.guard.last))
 
     def test_no_recovery_through_atlas_or_unverified_side(self):
         self.point_mode([.15,0.,1.3])
@@ -1017,6 +1126,67 @@ class FaceStation(_VisitFixture, unittest.TestCase):
         self.assertEqual(strips['right']['points'],0)
         self.assertFalse(strips['right']['raw_ok58'])
         self.assertIsNone(strips['right']['max_abs_height_m'])
+
+
+class SideHeight(unittest.TestCase):
+    @staticmethod
+    def scan(points, plane=(0.,0.,0.)):
+        from as2_agent.navigation.recovery57 import observe
+        from types import SimpleNamespace
+        world=SimpleNamespace(diag=dict(scan_ns=234,plane=plane))
+        return observe(world,np.array(points,float),defer_rear=True,defer_front=True,sides=True)
+
+    def test_signed_boundaries_with_independent_ground(self):
+        for key,sign in (("left",1),("right",-1)):
+            for h,ok in ((-.091,False),(-.09,True),(-.08,True),(.08,True),
+                         (.199,True),(.20,False),(.95,False),(.951,True),
+                         (3.12,True),(np.nan,False),(np.inf,False)):
+                with self.subTest(key=key,h=h):
+                    strip=self.scan([[0.,sign*.25,0.],[.1,sign*.30,h]])[key]
+                    self.assertEqual(strip["raw_ok58"],ok)
+
+    def test_plane_relative_ceiling_does_not_create_floor(self):
+        plane=(.1,-.03,-.40)
+        ground=.1*.2-.03*.30-.40
+        for h in (-.08,.15,.951,3.10):
+            self.assertFalse(self.scan([[.2,.30,ground+h]],plane)["left"]["raw_ok58"])
+        pts=[[.2,.30,ground],[.2,.30,ground+.96],[.2,.30,ground+3.10]]
+        info=self.scan(pts,plane)["left"]
+        self.assertTrue(info["raw_ok58"])
+        self.assertEqual(info["overhead_points"],2)
+        self.assertEqual(info["floor_candidates"],1)
+        self.assertFalse(self.scan(pts+[[.2,.30,ground+.94]],plane)["left"]["raw_ok58"])
+
+    def test_sweep_includes_brake_reserve_and_cell_edge(self):
+        for y,ok in ((.30,False),(.35,False),(.39,True)):
+            info=self.scan([[0.,.3,0.],[.15,y,.40]])["left"]
+            self.assertEqual(info["raw_ok58"],ok)
+            self.assertEqual(info["sweep_hits"],int(not ok))
+        sides=self.scan([[0.,.3,0.],[0.,.30,-.12],[.5,0.,2.],[-.5,0.,2.]])
+        self.assertEqual(sides["left"]["drop_points"],1)
+        for key in ("front","rear","left"):
+            self.assertFalse(sides[key]["raw_ok58"])
+
+    def test_overhead_and_low_returns_do_not_override_map_or_missing_ground(self):
+        from as2_agent.navigation.side63 import side_strip
+        from as2_agent.navigation.tune63 import SIDE_SPEED
+        s=scene([])
+        s.live_grid62=dict(occ=[],weak=[],drops=[])
+        s.floor63=np.zeros((2*MID+1,2*MID+1),bool)
+        strips=self.scan([[0.,.30,0.],[.2,.30,3.1],[.1,.30,.16]])
+        row=dict(strips57=strips,path=dict(scan_ns=234,map47=dict(epoch=1),
+                                           evidence19=dict(clusters=[])))
+        def check():
+            return side_strip(row,s,1,[0.,SIDE_SPEED,0.])[1]
+        self.assertEqual(check(),"SIDE_GROUND")
+        s.floor63[MID-8:MID+9,MID+5:MID+8]=True
+        self.assertEqual(check(),"CLEAR")
+        for key in ("occ","weak","drops"):
+            s.live_grid62[key]=[[0,6]]
+            self.assertEqual(check(),"SIDE_OCCUPIED")
+            s.live_grid62[key]=[]
+        row["path"]["evidence19"]["clusters"]=[dict(cells=[[0,6]])]
+        self.assertEqual(check(),"SIDE_CLUSTER")
 
 
 class Space(unittest.TestCase):

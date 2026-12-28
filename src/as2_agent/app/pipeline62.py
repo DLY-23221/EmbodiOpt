@@ -90,7 +90,9 @@ class FrameFlow:
 
 
 class Latest(workers47.Latest):
-    def __init__(self, fds, prepare, reader=link43.latest, *, detect=None, size=None):
+    def __init__(self, fds, prepare, reader=link43.latest, *, detect=None, size=None, station=False):
+        self.station=station
+        self.superseded=0
         self.detect = detect
         self.size = size
         self.available = threading.Event()
@@ -104,8 +106,12 @@ class Latest(workers47.Latest):
     def take(self, timeout=0.):
         if timeout:
             self.available.wait(timeout)
-        self.available.clear()
-        return super().take()
+        with self.lock:
+            if self.fault:
+                raise self.fault
+            self.available.clear()
+            item,self.slot=self.slot,None
+            return item
 
     def close(self):
         super().close()
@@ -163,6 +169,16 @@ class Latest(workers47.Latest):
                             continue
                         existing = seq
                         job = pool.submit(self.prepare, raw, stamp, seq, tc)
+                    # A newer, complete pair has arrived. A station must not
+                    # start a costly plan on its predecessor during JPEG decode.
+                    if self.station and self.detector is None:
+                        with self.lock:
+                            if self.slot is not None:
+                                self.slot[2].cancel()
+                                self.slot=None
+                                self.available.clear()
+                                self.overwritten+=1
+                                self.superseded+=1
                     image = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
                     if image is None:
                         raise ValueError("BAD_JPEG62")

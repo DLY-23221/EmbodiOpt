@@ -17,7 +17,7 @@ def classify(row):
     if (
         not d.get("registered")
         or d.get("near18_truncated", True)
-        or not d.get("near18")
+        or d.get("near18") is None or not len(d["near18"])
         or len(d["near18"]) != d.get("near18_total")
     ):
         return set()
@@ -73,7 +73,7 @@ def weak_pending(row):
     if (
         not d.get("registered")
         or d.get("near18_truncated", True)
-        or not pts
+        or pts is None or not len(pts)
         or len(pts) != d.get("near18_total")
     ):
         return set()

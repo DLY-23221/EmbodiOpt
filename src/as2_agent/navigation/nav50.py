@@ -89,6 +89,43 @@ def direct_clear(scene, goal):
     return sweep(scene, dense(direct_path(scene,goal))) == "CLEAR"
 
 
+def station_turn(scene, head, audit, previous=0.):
+    """Compare both ways around to a rearward bearing. Never wrap the long sweep."""
+    from as2_agent.navigation.recovery57 import yaw_path
+    from as2_agent.navigation.lattice50 import layers
+    if abs(head) < math.radians(135):
+        return head
+    choices = audit["turn_choice85"] = {}
+    best, selected = -math.inf, head
+    for delta in (head, head-math.copysign(math.tau,head)):
+        key = "LEFT" if delta > 0 else "RIGHT"
+        arc = yaw_path(scene,delta)
+        info = choices[key] = dict(angle_rad=round(delta,4), sweep=sweep(scene,arc))
+        if info["sweep"] != "CLEAR":
+            continue
+        width = corridor56(scene,arc)
+        if width < PASSAGE:
+            info["sweep"] = "NARROW"
+            continue
+        # A rectangular body can have identical minimum width on both
+        # sweeps. Prefer turning the nose through the more open half.
+        space = .60
+        for body, hits in layers(scene,arc):
+            near = hits[(np.abs(hits) <= L+space+2*body.radius).all(axis=1)]
+            if len(near):
+                x,y = near.T
+                d2 = (x-L*body.c)**2 + (y-L*body.s)**2
+                space = min(space, math.sqrt(float(d2.min()))-math.sqrt(2)*body.radius)
+        # Costs in metres. A small preference for continuing the same
+        # turn prevents toggling on either side of the +/-pi seam.
+        score = .5*width + space - L*abs(delta) + (D if previous*delta > 0 else 0.)
+        info.update(width_m=width,nose_gap_m=round(space,4),score=round(score,4))
+        if score > best:
+            best,selected = score,delta
+    choices["chosen"] = ("LEFT" if selected > 0 else "RIGHT") if math.isfinite(best) else None
+    return selected
+
+
 def tail_blocks_turn(scene, head):
     """Check the requested local turn, including the part beyond the next yaw command."""
     hits = scene.hits[(np.abs(scene.hits) < .55).all(axis=1)]
@@ -440,7 +477,10 @@ class Local:
 
         def wait(why, reset=False):
             if reset:
+                rejected = self.rejections
                 self.cancel()
+                if self.point_goal and why in ("BLOCKED_ENTRY","NO_ROUTE","OVERLAP"):
+                    self.rejections = rejected
             self.prev[:] = 0.0
             o["mode"] = why
             return o
@@ -879,8 +919,15 @@ class Local:
             if inside(segment).all() and np.min(s.hint62[tuple(segment.T)]) < 0.45:
                 cached = False
                 o["early62"] = "RESCORE"
+        chosen_turn = None
         if station_line:
             path=direct_path(s,goal)
+            short=path[1,2]-s.yaw
+            chosen_turn=station_turn(s,short,o,self.prev[1])
+            if chosen_turn*short < 0:
+                # Two segments preserve the intended rotation in dense().
+                path[1:,2]=s.yaw+chosen_turn
+                path=np.insert(path,1,[0.,0.,s.yaw+.5*chosen_turn],axis=0)
             self.route=self.alt=None
             o.update(result="DIRECT",expanded=0)
         elif not cached:
@@ -953,7 +1000,16 @@ class Local:
                         option = door_line(s,person)
                         if option and door_pivot(option[0],"DOOR_ENTRY"):
                             return o
-                    return retreat60("BLOCKED_ENTRY")
+                    if self.point_goal:
+                        self.rejections.record(s,path[:2])
+                    result=retreat60("BLOCKED_ENTRY")
+                    if (self.point_goal and try_pivot is not None and marked is None
+                            and o["attempt60"]["phase"] in ("REAR_VETO","SWEEP_VETO")):
+                        o["mode"]="START_OVERLAP"
+                        try_pivot(o)
+                        if o["mode"]=="START_OVERLAP":
+                            o["mode"]="BLOCKED_ENTRY"
+                    return result
                 adjusted = delayed_entry(s,path)
                 if adjusted is None:
                     self.rejections.record(s,path)
@@ -1039,6 +1095,9 @@ class Local:
         if direct:
             head = wrap(math.atan2(goal[1], goal[0]) - s.yaw)
             o["aim62"] = "PERSON"
+            if chosen_turn is not None and chosen_turn*head < 0:
+                head=chosen_turn
+                o["aim62"]="TURN_CLEARANCE"
             # The station waypoint does not move. Let the yaw ramp settle on
             # aligned segments instead of steering at every centimetre of jitter.
             # A new bend, a blocked chord or a larger cross-track error still steers.
@@ -1050,6 +1109,10 @@ class Local:
         # Preserve an in-place pivot when the lattice turns before translating.
         j = min(len(path) - 1, int(np.searchsorted(arc, 0.065)) + 1)
         initial = wrap(path[j, 2] - s.yaw)
+        if self.point_goal and not direct and j>1:
+            # Preserve the turn actually swept by the lattice. Wrapping the
+            # endpoint alone can select the colliding side of a >180° turn.
+            initial = wrap(path[0,2]-s.yaw) + sum(wrap(a) for a in np.diff(path[:j+1,2]))
         if not direct and abs(initial) > 0.36:
             head = initial
         o["heading_error"] = round(head, 3)

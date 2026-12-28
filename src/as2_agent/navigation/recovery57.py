@@ -5,7 +5,7 @@ from typing import NamedTuple
 import numpy as np
 from scipy.spatial import cKDTree
 from as2_agent.navigation.grid50 import rot, wrap, D, L, PASSAGE
-from as2_agent.navigation.tune63 import NARROW_WIDTH, narrow_proof
+from as2_agent.navigation.tune63 import NARROW_WIDTH, SIDE_PROBE, narrow_proof
 from as2_agent.navigation.lattice50 import sweep, corridor56, dense, fixed_layers
 from as2_agent.navigation.footprint50 import separation
 from identity43 import overlap
@@ -63,6 +63,38 @@ def strip_ground(world, strip, sign, *, scene=None):
     strip.update(clear=gap <= 0.075, max_gap=round(gap, 4))
 
 
+SIDE_TOP_M = .95  # Relative to fitted ground, as in the lab atlas.
+SIDE_FLOOR_BAND_M = .075  # Raw candidates only. side_strip verifies measured ground.
+
+
+def _side_scan(x, y, z, plane, sign, stamp):
+    from core16 import DROP_BELOW, POSITIVE_MIN
+
+    a, b, c = plane
+    roi = (abs(x) <= .45) & (y * sign >= .21) & (y * sign <= .40)
+    u, v = x[roi], y[roi]
+    h = z[roi] - (a*u + b*v + c)
+    valid = np.isfinite(h)
+    finite = abs(h[valid])
+    # A pure lateral move sweeps a rectangle. Include braking travel and
+    # the full source cell even if only its edge can touch the envelope.
+    swept = separation(u, sign*v - SIDE_PROBE/2, 0.,
+                       half=(PASSAGE + SIDE_PROBE)/2) <= 0
+    floor = int(np.count_nonzero(swept & (abs(h) <= SIDE_FLOOR_BAND_M)))
+    drops = int(np.count_nonzero(valid & (h < DROP_BELOW)))
+    raised = valid & (h >= POSITIVE_MIN) & (h <= SIDE_TOP_M)
+    hits = int(np.count_nonzero(swept & raised))
+    return dict(sign=sign, stamp58=stamp, points=len(h),
+                floor_candidates=floor, drop_points=drops,
+                raised_points=int(raised.sum()), sweep_hits=hits,
+                overhead_points=int(np.count_nonzero(valid & (h > SIDE_TOP_M))),
+                # Keep this field comparable with earlier trace files.
+                height_outliers=int(np.count_nonzero(finite > SIDE_FLOOR_BAND_M)),
+                invalid_points=len(h)-len(finite),
+                max_abs_height_m=round(float(finite.max()),5) if len(finite) else None,
+                raw_ok58=bool(floor and len(finite)==len(h) and not drops and not hits))
+
+
 def observe(g, raw, *, defer_rear=False, defer_front=False, sides=False):
     """Coverage of two short strips outside the body. Deskewed floor plus a raw veto."""
     if raw is None or not g or "plane" not in g.diag:
@@ -91,15 +123,7 @@ def observe(g, raw, *, defer_rear=False, defer_front=False, sides=False):
             strip_ground(g, result[side], sign)
     if sides:
         for name, sign in (("left", 1), ("right", -1)):
-            roi = (abs(x) <= 0.45) & (y * sign >= 0.21) & (y * sign <= 0.40)
-            height = z[roi] - a * x[roi] - b * y[roi] - c
-            finite = abs(height[np.isfinite(height)])
-            outliers = int(np.count_nonzero(finite > .075))
-            result[name] = dict(sign=sign, stamp58=g.diag.get("scan_ns"),
-                                points=len(height), height_outliers=outliers,
-                                invalid_points=len(height)-len(finite),
-                                max_abs_height_m=round(float(finite.max()),5) if len(finite) else None,
-                                raw_ok58=bool(len(height) and len(finite)==len(height) and not outliers))
+            result[name] = _side_scan(x, y, z, (a,b,c), sign, g.diag.get("scan_ns"))
     return result
 
 

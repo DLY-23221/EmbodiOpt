@@ -56,6 +56,101 @@ def scene():
 
 
 class Geometry(unittest.TestCase):
+    def test_station_rear_requires_recent_floor_in_same_atlas(self):
+        from as2_agent.following.trail58 import stopped_floor,atlas_rear
+        from as2_agent.navigation.grid50 import M
+        from path6 import MID
+        live=Scene(np.zeros((N,N),bool),np.ones((N,N),bool))
+        live.history63=np.ones((2*MID+1,2*MID+1),bool)
+        live.observed63=np.zeros_like(live.history63)
+        live.revoked70=np.zeros_like(live.occ)
+        live.floor_times85=np.full_like(live.occ,16.,float)
+        pose=np.array([1.,.8,-1.134])
+        odom=np.array([-3.,2.,.9])
+        old=stopped_floor(live,pose,odom,20.,100000000000,"lab")
+        live.history63[:]=False
+        route=SimpleNamespace(distance=np.ones((160,160)),lo=np.array([-80,-80]),
+                              fine_grid=(np.zeros((400,400),np.int8),np.array([-200,-200])))
+        def check(stamp=177000000000,revision="lab",prev=old,here=pose):
+            return atlas_rear(live,route,here,odom,stamp,revision,prev)
+        self.assertTrue(check()["supported"])
+        self.assertEqual(check()["known"],79)
+        self.assertFalse(check(prev=None)["supported"])
+        self.assertFalse(check(revision="other")["supported"])
+        self.assertFalse(check(stamp=188000000000)["supported"])
+        self.assertFalse(check(stamp=95000000000)["supported"])
+        self.assertFalse(check(here=pose+[.4,0,0])["supported"])
+        live.revoked70[M-10,M]=True
+        self.assertFalse(check()["supported"])
+        live.revoked70[:]=False
+        route.fine_grid[0][:]=-1
+        self.assertFalse(check()["supported"])
+        route.fine_grid[0][:]=0
+        route.distance[:]=0
+        self.assertFalse(check()["supported"])
+        self.assertFalse(live.history63.any())
+
+    def test_rear_after_turn_checks_registration_corridor_and_stopped_odom(self):
+        from as2_agent.following.trail58 import atlas_rear,stopped_floor
+        from path6 import MID
+        live=Scene(np.zeros((N,N),bool),np.ones((N,N),bool))
+        live.history63=np.ones((2*MID+1,2*MID+1),bool)
+        live.revoked70=np.zeros_like(live.occ)
+        live.floor_times85=np.full(live.occ.shape,16.)
+        old=stopped_floor(live,[0.,.24,0.],[0.,0.,0.],20.,100000000000,"lab")
+        live.history63[:]=False
+        old["start_odom"]=[0.,0.,0.]
+        route=SimpleNamespace(distance=np.ones((160,160)),lo=np.array([-80,-80]),
+                              fine_grid=(np.zeros((400,400),np.int8),np.array([-200,-200])))
+        def check(stamp=177000000000):
+            return atlas_rear(live,route,np.array([.15,-.04,-.54]),np.array([.15,-.04,-.54]),
+                              stamp,"lab",old)
+        self.assertTrue(check()["supported"])
+        self.assertAlmostEqual(check()["alignment_m"],.24)
+        route.fine_grid[0][175:195,223:236]=1
+        self.assertFalse(check()["supported"])
+        route.fine_grid[0][:]=0
+        self.assertFalse(check(191000000000)["supported"])
+        old["start_odom"]=[.21,0.,0.]
+        self.assertFalse(check()["supported"])
+        old["start_odom"]=[0.,0.,0.]
+        old["pose"]=[0.,.50,0.]
+        self.assertFalse(check()["supported"])
+
+    def test_atlas_support_cannot_override_a_current_return(self):
+        from as2_agent.following.trail58 import Trail
+        from path6 import MID
+        s=Scene(np.zeros((N,N),bool),np.ones((N,N),bool))
+        s.history63=np.zeros((2*MID+1,2*MID+1),bool)
+        s.live_grid62=dict(weak=[],occ=[],drops=[])
+        s.departure85="BACKUP"
+        from as2_agent.following.trail58 import REAR,OUTSIDE,BRAKE_ROWS
+        s.rear_floor85=dict(supported=True,known=79,stamp=10,epoch=1,
+                            measured=np.vstack((REAR[OUTSIDE],BRAKE_ROWS)))
+        rear=dict(clear=False,raw_ok58=True,stamp58=10,points=0)
+        row=dict(task=1,seq=5,back57=True,trail58=True,gap_ms=21,stamp_ns=10,
+                 mission78=dict(kind="station"),strips57=dict(rear=rear),
+                 path=dict(map47=dict(epoch=1),registered=True,scan_ns=10,
+                           odom30=[0.,0.,0.],evidence19=dict(clusters=[])))
+        def accepted():
+            return Trail().check(row,s,None)
+        self.assertTrue(accepted())
+        self.assertEqual(row["rear58"]["floor_source85"],"ATLAS_RECENT")
+        del s.departure85
+        self.assertTrue(accepted())
+        rear["raw_ok58"]=False
+        self.assertFalse(accepted())
+        rear["raw_ok58"]=True
+        for key in ("occ","weak","drops"):
+            s.live_grid62[key]=[[-10,0]]
+            self.assertFalse(accepted())
+            s.live_grid62[key]=[]
+        row["mission78"]["kind"]="approach"
+        self.assertFalse(accepted())
+        row["mission78"]["kind"]="station"
+        s.rear_floor85["stamp"]=9
+        self.assertFalse(accepted())
+
     def test_small_votes(self):
         self.assertEqual(classify(data()), {(7, -4), (8, -4)})
         for kw in [
@@ -214,6 +309,65 @@ class Geometry(unittest.TestCase):
 
 
 class Pipeline(unittest.TestCase):
+    def test_dense_station_parallel_review_preserves_history_and_grid(self):
+        from strict32 import Strict32
+        from concurrent.futures import ThreadPoolExecutor
+        rng=np.random.default_rng(171)
+        y=rng.integers(-250,1050,16882)
+        h=rng.integers(200,710,len(y))
+        x=np.rint(705+.55*y+rng.normal(0,19,len(y)))
+        p=np.column_stack((x,y,h-320,h,np.ones(len(y)))).astype(np.int32)
+        rays=dict(laser_xyz=p[:,:3].astype(np.float32)*.001,
+                  ring=(h//10).astype(np.uint16),intensity=np.full(len(y),15),
+                  protected=np.zeros(len(y),bool))
+        baseline,live=[Strict32(filter_body=True,corner_review=True) for _ in range(2)]
+        with ThreadPoolExecutor(1) as pool,patch.object(pool,"submit",wraps=pool.submit) as submit:
+            live.front_pool=pool
+            for i in [*range(1,12),13]:
+                a,b=[obj.scan(p,i,i*.1,i*100_000_000,(0,0,0),[0,0,-.32],
+                              rays=rays,pose=[0,0,0]) for obj in (baseline,live)]
+                np.testing.assert_array_equal(a[0],b[0])
+                np.testing.assert_array_equal(a[1],b[1])
+                self.assertEqual(a[2],b[2])
+                if i==13:
+                    self.assertFalse(b[2]["confirmed"])
+            self.assertEqual(submit.call_count,12)
+
+    def test_station_does_not_take_old_pair_during_newer_decode(self):
+        fds,jpg=self.pair()
+        decoding=threading.Event()
+        release=threading.Event()
+        decode=cv2.imdecode
+        def gated(*args):
+            if hold.is_set():
+                decoding.set()
+                release.wait(2.)
+            return decode(*args)
+        hold=threading.Event()
+        with patch.object(cv2,"imdecode",gated):
+            w=pipeline62.Latest(fds,lambda *a:a,station=True)
+            self.addCleanup(w.close)
+            self.addCleanup(release.set)
+            for seq in (1,2):
+                link43.put(fds["lidar"],"lidar",seq,seq,seq,seq*1000,b"laser")
+                link43.put(fds["camera"],"camera",seq,seq+.02,seq,seq*1000,jpg)
+                if seq==1:
+                    self.assertTrue(w.wait_ready(2.))
+                    hold.set()
+            self.assertTrue(decoding.wait(2.))
+            self.assertIsNone(w.take())
+            release.set()
+            item=self.take(w)
+            self.assertEqual(item[0][0],2)
+            self.assertEqual(item[2].result(),(b"laser",2000,2,2))
+            self.assertEqual(w.overwritten,1)
+
+    def test_dense_near_audit_uses_exact_log_subset(self):
+        from as2_agent.perception.echoes63 import log_near
+        rows=np.zeros((16882,11),np.int64)
+        rows[2200::3,3:5]=[360,-210]
+        self.assertEqual(log_near(dict(near18=rows)),log_near(dict(near18=rows.tolist())))
+
     def pair(self):
         fds = {k: link43.allocate(k) for k in ("camera", "lidar")}
         for fd in fds.values():

@@ -226,15 +226,18 @@ def _hough_distances(xy):
     return np.column_stack([np.abs((xy-origin) @ n-d) for n,d in models])
 
 
-def _hough_corner(group, frame, dist=None, *, layered=False):
-    if len(group) < 2*MIN_SUPPORT or np.ptp(group[:,3]) < MIN_RISE_MM:
+def _hough_corner(group, frame, dist=None, *, layered=False, checked_xyz=None):
+    if len(group) < 2*MIN_SUPPORT:
         return None
-    xyz = group[:,:3] @ frame
-    xy = xyz[:,:2]
-    if np.linalg.norm(np.ptp(xy,axis=0)) < MIN_SPAN_MM:
-        return None
+    xyz = checked_xyz
+    if xyz is None:
+        if np.ptp(group[:,3]) < MIN_RISE_MM:
+            return None
+        xyz = group[:,:3] @ frame
+        if np.linalg.norm([np.ptp(xyz[:,0]),np.ptp(xyz[:,1])]) < MIN_SPAN_MM:
+            return None
     if dist is None:
-        dist = _hough_distances(xy)
+        dist = _hough_distances(xyz[:,:2])
     if dist is None:
         return None
     # At the sensor's millimetre resolution, assign ties to the stronger peak.
@@ -279,13 +282,13 @@ def _ordinary_surfaces42(group, frame, *, review=False):
     if len(group) < MIN_SUPPORT or np.ptp(group[:,3]) < MIN_RISE_MM:
         return [], group
     xyz = group[:,:3] @ frame
-    if np.linalg.norm(np.ptp(xyz[:,:2],axis=0)) < MIN_SPAN_MM:
+    if np.linalg.norm([np.ptp(xyz[:,0]),np.ptp(xyz[:,1])]) < MIN_SPAN_MM:
         return [], group
     dist = _hough_distances(xyz[:,:2])
     if dist is None:
         return [], group
     # Range segmentation can already have separated the height layers.
-    corner = _hough_corner(group, frame, dist, layered=review)
+    corner = _hough_corner(group, frame, dist, layered=review, checked_xyz=xyz)
     if corner is not None:
         return corner
     wall = _refine42(xyz, frame, dist[:,0] <= 1.5 * BAND_MM, .5, MIN_SPAN_MM)

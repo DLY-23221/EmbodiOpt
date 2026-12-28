@@ -390,6 +390,7 @@ class Tap:
         self.continuity26 = Continuity()
         self.perception = Perception(out)
         if getattr(self.mission,"point_visit",None) is not None:
+            self.perception.array_audit=True
             # The SDK reader already keeps a timestamped history independent of YOLO.
             self.mission.point_visit.feedback = self.perception.states.rows
         self.wall_samples = None
@@ -641,6 +642,7 @@ class Tap:
             self.reader.close()
             self.metrics["raw_prefetched62"] = self.reader.paired
             self.metrics["pair_replaced47"] = self.reader.overwritten
+            self.metrics["pair_superseded85"] = getattr(self.reader,"superseded",0)
         if self.bg:
             self.bg.close()
             self.metrics["log_peak62"] = self.bg.peak
@@ -724,6 +726,7 @@ class Tap:
             if self.reader is None:
                 gpu = isinstance(self.vision, Vision45) and self.vision.device != "cpu"
                 self.reader = Latest(fds, self.perception.prepare,
+                                     station=getattr(self.mission,"point_visit",None) is not None,
                                      detect=self.vision.detect63 if gpu else None,
                                      size=self.detector_size63)
             # Wait in the handoff itself. A ready pair no longer has to go
@@ -2008,6 +2011,9 @@ def session(a, cfg, vision, target):
             gmc = getattr(getattr(vision, "mot", None), "gmc", None)
             if getattr(gmc, "method", None) == "sparseOptFlow":
                 tap.flow66 = vision.mot.gmc = FrameFlow(gmc, flow_pool)
+            elif vision is None and getattr(tap.mission,"point_visit",None) is not None:
+                # This worker is idle during LiDAR-only station navigation.
+                tap.perception.strict32.front_pool=flow_pool
             tap.pool = pool
             from as2_agent.navigation.maps57 import Catalogue
 
@@ -2343,6 +2349,12 @@ def session(a, cfg, vision, target):
             except OSError as exc:
                 result["sample_error"] = str(exc)
             print("主动任务结果", result, flush=True)
+        recording = summary.get("recording66") or {}
+        if (recording.get("camera") and getattr(a, "mission_id", None)
+                and os.environ.get("AS2_REVIEW_EXPORT85") == a.mission_id
+                and (summary.get("mission78") or {}).get("outcome") == "OBSERVED"):
+            # The calling agent will overlap the export with stopped photo review.
+            recording["review_export85"] = True
         bundle(folder, summary, tap.snapshots.files if tap else ())
         if tap and tap.total:
             try:
@@ -2355,7 +2367,7 @@ def session(a, cfg, vision, target):
                     type(exc).__name__,
                     str(exc)[:200],
                 )
-        if tap and tap.media is not None and tap.media.video_count:
+        if tap and tap.media is not None and tap.media.video_count and not recording.get("review_export85"):
             from as2_agent.app.media66 import export
             print("采集会话已结束，正在本机导出视频和动图。", flush=True)
             try:

@@ -16,6 +16,7 @@ I, J = np.indices((N, N)) - MID
 AUDIT = (I >= 3) & (I <= 24) & (abs(J) <= 10)
 # Height above the fitted ground plane. Compare before mm quantization.
 POSITIVE_MIN = 0.20
+DROP_BELOW = -0.09
 RGB_BRAKE_MIN = 0.075
 
 
@@ -317,7 +318,7 @@ def process(
     x, y, z = env.T
     h = z - (plane[0] * x + plane[1] * y + plane[2])
     protected = rgb[src] | overlap(env, seg, h >= 0.075)
-    patch = relief(x, y, h, plane, seg, limit) & ~protected & (h >= -0.09)
+    patch = relief(x, y, h, plane, seg, limit) & ~protected & (h >= DROP_BELOW)
     h[patch] = 0.0
     # Exclude the modeled chassis only. Swept clearance is not a self-return.
     # Joint filtering runs before deskew and Strict32 handles body-region BULK.
@@ -336,7 +337,7 @@ def process(
         ),
         rgb_diagnostic_only=int(rgb_only.sum()),
     )
-    neg = (h < -0.09) & visible
+    neg = (h < DROP_BELOW) & visible
     k = np.flatnonzero(
         pos & hint[src] & ~protected & (h <= 0.27) & (x > 0.14) & (x < 1.2) & (abs(y) < 0.27)
     )
@@ -374,7 +375,7 @@ def process(
     up, down, sparse = separate(i, j, env, pos, neg, protected)
     diag["rim_removed"] = int(len(rim))
     if audit18:
-        if audit18 == "rgb":
+        if audit18 in ("rgb","rgb_array"):
             use = (pos & up[i, j]) | (neg & down[i, j])
             diag["_rgb18"] = np.column_stack((env[use], h[use], i[use] - MID, j[use] - MID, neg[use]))
         # Recover the pre-rim occupancy by adding this delta.
@@ -408,8 +409,11 @@ def process(
                 )
             )
             .astype(np.int64)
-            .tolist()
         )
+        # Keep all returns through the live checks. Only the logger needs
+        # Python rows for a dense station frame.
+        if audit18!="rgb_array" or len(take)<=2048:
+            diag["near18"]=diag["near18"].tolist()
     if evidence:
         # Keep original coordinates and source offsets for the next near-field audit.
         use = (pos | neg) & (abs(x) <= 1.2) & (abs(y) <= 0.65)

@@ -69,6 +69,21 @@ class SemanticMap(unittest.TestCase):
                 self.assertEqual(len(route.fixed),1)
                 self.assertEqual(self.base.read_bytes(),original)
 
+    def test_blocked_rear_can_use_receding_side_exit_at_nose(self):
+        # A right front corner overlaps the atlas. A straight sideways
+        # translation clears it in three steps without approaching any cell.
+        rows=self.rows.copy()
+        rows[(rows[:,:2]==[8,-1]).all(1),3]=1
+        place47.atomic(self.base,rows)
+        route=sem.plan(self.folder,[0.,0.,0.],[-1.,1.,0.],rolling=True,excluded=("BACKUP",))
+        self.assertEqual(route.departure.mode,"LEFT")
+        self.assertEqual(route.departure.steps,3)
+        # A second overlap on the other side rules out that translation.
+        rows[(rows[:,:2]==[8,1]).all(1),3]=1
+        place47.atomic(self.base,rows)
+        with self.assertRaises(sem.StartBlocked):
+            sem.plan(self.folder,[0.,0.,0.],[-1.,1.,0.],rolling=True,excluded=("BACKUP",))
+
     def test_tight_start_never_crosses_unknown_or_new_obstacle(self):
         start=[0.,0.,0.]
         self.rows[(self.rows[:,:2]==[-4,0]).all(1),4]=1
@@ -451,6 +466,64 @@ class SemanticMap(unittest.TestCase):
         data=sem.load(self.folder)
         data["zones"]["MEETING"].update(polygon=[[0,-1],[1.7,-1],[1.7,1.5],[0,1.5]],door=door or [])
         self.layer.write_text(json.dumps(data))
+
+    def test_equipment_cost_survives_live_replanning_and_straight_shortcuts(self):
+        from as2_agent.navigation.grid50 import M
+        from types import SimpleNamespace
+        data=sem.load(self.folder)
+        data["zones"]["CART"]["polygon"]=[[-.4,-.35],[.4,-.35],[.4,.35],[-.4,.35]]
+        data["stations"]["EXT-A-C"]=[1.45,0.,0.]
+        self.layer.write_text(json.dumps(data))
+        start,goal=[-1.45,0.,0.],data["stations"]["EXT-A-C"]
+        path=sem.plan(self.folder,start,goal,rolling=True)
+        self.assertFalse(path.direct_to_goal(start[:2]))
+        live=SimpleNamespace(occ=np.zeros((2*M+1,2*M+1),bool),offset=np.zeros(2),yaw=0.)
+        xy,room,cost=path.rolling_path(np.array(start),np.array(goal[:2]),live,(),0)
+        for line in (path,xy):
+            self.assertTrue(all(y>.65 for x,y in line if abs(x)<.4))
+            np.testing.assert_allclose(line[-1],goal[:2])
+        # The region is not a wall. Both solvers must be able to cross
+        # it if there is only one aisle.
+        self.assertTrue(np.array_equal(room,path.distance))
+        self.assertEqual(len(path.fixed),0)
+        self.rows[np.abs(self.rows[:,1])>=9,3]=1
+        place47.atomic(self.base,self.rows)
+        self.layer.unlink()
+        data["revision"]=sem.load(self.folder)["revision"]
+        self.layer.write_text(json.dumps(data))
+        path=sem.plan(self.folder,start,goal,rolling=True)
+        self.assertIsNotNone(path.rolling_path(np.array(start),np.array(goal[:2]),live,(),0))
+
+    def test_start_inside_another_equipment_zone_still_gets_a_smooth_exit(self):
+        data=sem.load(self.folder)
+        data["zones"]["CART"]["polygon"]=[[-1.7,-.35],[-1.2,-.35],[-1.2,.35],[-1.7,.35]]
+        self.layer.write_text(json.dumps(data))
+        start,goal=[-1.45,.01,0.],[1.43,.52,0.]
+        path=sem.plan(self.folder,start,goal,rolling=True)
+        steps=np.diff(path.xy,axis=0)
+        angle=np.unwrap(np.arctan2(steps[:,1],steps[:,0]))
+        self.assertLess(max(abs(np.diff(angle))),math.radians(10))
+        self.assertTrue(all(path.clear_chord(a,b) for a,b in zip(path,path[1:])))
+        np.testing.assert_allclose(path.xy[[0,-1]],np.array([start,goal])[:,:2])
+
+    def test_only_the_destination_equipment_is_exempt_from_the_detour_cost(self):
+        for key in ("CART","ROBOT","EXT-A","EXT-B","EXT-C"):
+            with self.subTest(zone=key):
+                data=sem.load(self.folder)
+                for zone in data["zones"].values():
+                    zone["polygon"]=[]
+                data["zones"][key]["polygon"]=[[-.4,-.35],[.4,-.35],[.4,.35],[-.4,.35]]
+                start,station,home=[-1.45,0.,0.],[.8,0.,0.],[1.45,0.,0.]
+                data["stations"]={key+"-C":station}
+                self.layer.write_text(json.dumps(data))
+                approach=sem.plan(self.folder,start,station,rolling=True)
+                returning=sem.plan(self.folder,start,home,rolling=True)
+                self.assertIsNone(approach.equipment)
+                self.assertIsNotNone(returning.equipment)
+                self.assertFalse(returning.direct_to_goal(start[:2]))
+                np.testing.assert_allclose(approach.distance,returning.distance,atol=1.e-6)
+                np.testing.assert_array_equal(approach.distance>=sem.CLEARANCE,
+                                              returning.distance>=sem.CLEARANCE)
 
     def test_only_meeting_perimeter_blocks_even_when_floor_is_continuous(self):
         for key in ("CART","ROBOT","EXT-A","EXT-B","EXT-C"):

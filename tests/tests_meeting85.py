@@ -148,6 +148,283 @@ class Entrance(unittest.TestCase):
 
 
 class CommonRegistration(unittest.TestCase):
+    def test_partial_floor_improvement_requires_independent_evidence_and_three_votes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        route=SimpleNamespace(fixed=np.zeros((50,2)))
+        live=SimpleNamespace(relative=lambda xy:xy,boundary=lambda:route.fixed)
+        for strong,worse in ((True,False),(True,True),(False,False)):
+            review=RouteReview()
+            scene=dict(reason="MATCH",held_out=700,fine_margin=.1064,coarse_gain=.0713,
+                       structure_gain=.2644,fine_support=.8686,scale_gap_m=.049)
+            if not strong:
+                scene["fine_margin"]=.02
+            def fit(fix,raw,seed,*args):
+                k=int(raw[0,0])//2
+                return seed+[[0,.2635,.001],[0,.2347,.003],[0,.25,.002]][k],dict(
+                    support=.9986,wide=True,scene=scene)
+            def cells(route,live,pose):
+                return (51 if worse else [37,38,38][i//2]) if pose[1]>.1 else [46,50,48][i//2]
+            with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",fit), \
+                    patch("as2_agent.inspection.route_review85.conflicts",cells):
+                for i in range(6):
+                    diag={}
+                    q=review.update(pool,None,route,live,np.zeros(3),(10+i)*10**8,np.full((1,3),i),diag)
+                    pool.submit(lambda:None).result(timeout=2)
+                    if i<5 or worse or not strong:
+                        self.assertIsNone(q)
+                    else:
+                        self.assertIsNotNone(q)
+                        self.assertEqual(diag["alignment85"]["votes"],3)
+
+    def test_moving_pnp_uses_two_distinct_motion_compensated_frames(self):
+        from as2_agent.inspection.route_evidence85 import repeated_hint
+        from as2_agent.localization.map86 import compose
+        a=np.array([0.,0.,3.13])
+        b=np.array([-.24,0.,-3.13])
+        offset=np.array([.32,.02,.01])
+        history=dict(seed=a.tolist(),stamp=10**9,pose=compose(offset,a).tolist(),image=3)
+        now=dict(seed=b.tolist(),stamp=1_400_000_000,pose=compose(offset,b).tolist(),image=4)
+        self.assertIsNone(repeated_hint(None,now))
+        np.testing.assert_allclose(repeated_hint(history,now),now["pose"])
+        for fields in (dict(stamp=10**9),dict(stamp=4*10**9),dict(image=3),dict(pose=b.tolist())):
+            self.assertIsNone(repeated_hint(history,dict(now,**fields)))
+
+    def test_corner_uses_both_finite_walls_never_a_single_or_repeated_edge(self):
+        from as2_agent.inspection.route_evidence85 import corner_hint
+        def plane(a,b):
+            return dict(span_mm=1000,support=140,ends_mm=[[*a,0],[*b,0]])
+        faces=[plane([1000,-1000],[1000,0]),plane([1100,0],[2100,0])]
+        poly=np.array([[1.3,.1],[4.3,.1],[4.3,4.],[1.3,4.]])
+        info={}
+        q=corner_hint(faces,poly,np.zeros(3),.68,info)
+        np.testing.assert_allclose(q,[.3,.1,0.],atol=.001)
+        for bad in (faces[:1],[faces[0],faces[0]],[faces[0],plane([3000,0],[4000,0])]):
+            self.assertIsNone(corner_hint(bad,poly,np.zeros(3),.68,{}))
+        self.assertIsNone(corner_hint(faces,poly*.25+[.4,0],np.zeros(3),.68,{}))
+
+    def test_fake_strip_between_measured_wall_and_atlas_requires_localization_loss(self):
+        from as2_agent.inspection.route_evidence85 import false_corridor
+        room=np.array([[0.,2.],[5.,2.],[5.,5.],[0.,5.]])
+        pose=np.array([2.,0.,0.])
+        hit=np.column_stack((np.linspace(-.85,.85,30),np.full(30,.65)))
+        detour=[[0.,0.],[1.3,.5],[1.3,1.3],[-1.1,1.3],[-1.2,0.]]
+        self.assertTrue(false_corridor(room,pose,detour,hit))
+        self.assertFalse(false_corridor(room,pose,detour,hit[:5]))
+        self.assertFalse(false_corridor(room,pose,detour,hit+[0,1.34]))
+        self.assertFalse(false_corridor(room,pose,[[0.,0.],[-1.,0.]],hit))
+
+    def test_low_confidence_expands_then_requests_stationary_recovery(self):
+        from as2_agent.inspection.route_review85 import RouteReview
+        review=RouteReview()
+        self.assertEqual(review.radius,.68)
+        for i in range(12):
+            review.failure(i*400_000_000,np.array([i*.3,0.,0.]),"OUT_OF_RANGE")
+            if i==2:
+                self.assertGreater(review.radius,.68)
+                self.assertIsNone(review.relocate)
+        self.assertGreaterEqual(review.radius,1.5)
+        self.assertEqual(review.relocate,"MAP_DRIFT")
+        review.restart()
+        self.assertIsNone(review.relocate)
+        self.assertEqual(review.radius,.68)
+        for i in range(25):
+            review.failure(i*400_000_000,np.zeros(3),"AMBIGUOUS_SHIFT")
+        self.assertIsNone(review.relocate)
+
+    def test_manoeuvre_collects_fixes_and_requires_fresh_scan_on_exit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        review=RouteReview()
+        def match(fix,raw,seed,*args):
+            return seed+[.05,0.,0.],dict(support=.98,wide=False)
+        with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",match):
+            steps=[]
+            for i in range(10):
+                pose=np.array([-.03*i,0.,.01*i])
+                diag={}
+                q=review.update(pool,None,None,None,pose,(10+i)*10**8,
+                                np.zeros((1,3)),diag,guard="BACK" if i<6 else None)
+                pool.submit(lambda:None).result(timeout=2)
+                if i<=6:
+                    self.assertIsNone(q)
+                if i==3:
+                    row=diag["alignment85"]
+                    self.assertEqual(row["status"],"TRACKED")
+                    np.testing.assert_allclose(row["estimate"],pose+[.05,0.,0.],atol=1e-10)
+                if i==6:
+                    self.assertEqual(diag["alignment85"]["trigger"],"AFTER_MANOEUVRE")
+                if q is not None:
+                    steps.append(i)
+            self.assertEqual(steps,[9])
+
+    def test_expanded_fit_requests_new_global_fix_without_committing_a_jump(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        review=RouteReview()
+        review.misses=5
+        def match(fix,raw,seed,*args):
+            return seed+[1.25,0.,0.],dict(support=.98,wide=True,scene=dict(reason="MATCH"))
+        with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",match):
+            for i in range(6):
+                q=review.update(pool,None,None,None,np.zeros(3),(10+i)*10**8,np.zeros((1,3)),{})
+                pool.submit(lambda:None).result(timeout=2)
+                self.assertIsNone(q)
+        self.assertEqual(review.relocate,"MAP_DRIFT")
+
+    def test_ambiguous_translation_freezes_position_and_discards_votes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        flags=[dict(scene=dict(reason="AMBIGUOUS_SHIFT",hint="PNP")),
+               dict(local_reason="AMBIGUOUS_SHIFT",scene=dict(reason="MATCH")),
+               dict(cause="AMBIGUOUS_SHIFT"),dict(held_axis_deg=105.),
+               dict(status="AMBIGUOUS_SHIFT"),dict(local_reason="AMBIGUOUS"),
+               dict(weak_axes_deg=[105,120])]
+        for extra in flags:
+            review=RouteReview()
+            def match(fix,raw,seed,*args):
+                return seed+[0.,.06,.01],dict(support=.99,wide=False,**extra)
+            with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",match):
+                for i in range(35):
+                    pose=np.array([.08*i,0.,0.])
+                    diag={}
+                    q=review.update(pool,None,None,None,pose,(10+i)*100_000_000,
+                                    np.zeros((1,3)),diag)
+                    pool.submit(lambda:None).result(timeout=2)
+                    self.assertIsNone(q)
+                    self.assertFalse(review.votes)
+                    self.assertIsNone(review.relocate)
+                self.assertGreater(review.stats["rejected"]["AMBIGUOUS_SHIFT"],2)
+
+    def test_clear_ambiguous_clear_starts_a_fresh_vote_sequence(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        review=RouteReview()
+        def match(fix,raw,seed,*args):
+            reason="AMBIGUOUS_SHIFT" if raw[0,0]==2 else "MATCH"
+            return seed+[0.,.045,0.],dict(support=.99,scene=dict(reason=reason))
+        with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",match):
+            applied=[]
+            for i in range(11):
+                fit=review.update(pool,None,None,None,np.zeros(3),(10+i)*10**8,np.full((1,3),i),{})
+                pool.submit(lambda:None).result(timeout=2)
+                if fit is not None:
+                    applied.append(i)
+            self.assertEqual(applied,[10])
+
+    def test_moving_confirmation_is_propagated_as_search_hint_only(self):
+        from as2_agent.inspection.route_review85 import RouteReview
+        review=RouteReview()
+        review.tracked=(1_000_000_000,np.zeros(3),np.array([.055,0.,0.]))
+        pose=np.array([-.15,0.,.30])
+        np.testing.assert_allclose(review.projected(1_400_000_000,pose),[-.095,0.,.30])
+        self.assertIsNone(review.projected(2_300_000_000,pose))
+        review.restart()
+        self.assertIsNone(review.projected(1_500_000_000,pose))
+
+    def test_scene_recovers_a_drift_beyond_the_single_icp_gate(self):
+        from as2_agent.inspection.route_review85 import register
+        from as2_agent.localization.start99 import Structure
+        from scipy.spatial import cKDTree
+        from depth43 import ROT,TL
+        from as2_agent.localization import lidar86
+        rng=np.random.default_rng(620)
+        # Different vertical surfaces with known correspondence, plus a
+        # floor to level the LiDAR. The floor itself is never a match.
+        cloud=rng.uniform([.8,-2.,.18],[3.,2.,2.17],(3200,3))
+        cloud[:1200,0]=2.9
+        cloud[1200:2300,1]=-1.8
+        cloud[2300:,1]=1.25
+        floor=rng.uniform([0.,-1.6,-.30],[2.2,1.6,-.30],(2000,3))
+        raw=(np.vstack((cloud,floor))-TL)@ROT["CAD_Z90"]
+        world=cloud+[0.,0.,.30]
+        tree=cKDTree(world)
+        grid=np.zeros((480,480),np.int8)
+        bank=Structure(world,grid,np.array([-200,-240]))
+        fix=SimpleNamespace(index=lidar86.Index([cloud,cloud]),route_tree=tree,
+                route_structure=bank,clear_pose=lambda p:True,start_issue=lambda p:None,
+                reference=(None,None,grid,None,dict(zones={"MEETING":dict(polygon=[])})))
+        seed=np.array([.26,-.16,.032])
+        fit,info=register(fix,raw,seed)
+        self.assertIsNotNone(fit,info)
+        self.assertEqual(info["scene"]["reason"],"MATCH")
+        self.assertTrue(info["wide"])
+        # The final pose uses the coarser keyframe coordinate convention.
+        self.assertLess(np.linalg.norm(fit[:2]),.04)
+        self.assertLess(abs(fit[2]),.01)
+        from as2_agent.inspection.route_review85 import ReviewContext
+        far,stats=register(fix,raw,np.array([.86,-.2,.032]),context=ReviewContext(1.10,1))
+        self.assertIsNotNone(far,stats)
+        self.assertLess(np.linalg.norm(far[:2]),.04)
+        self.assertEqual(stats["scene"]["radius_m"],1.10)
+        fix.clear_pose=lambda p:False
+        self.assertIsNone(register(fix,raw,seed)[0])
+
+    def test_background_retries_after_a_miss_and_uses_distinct_recent_scans(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        review=RouteReview()
+        def match(fix,raw,seed,*args):
+            if raw[0,0]==0:
+                return None,dict(status="UNVERIFIED")
+            return seed+[.04,0.,0.],dict(support=.98,wide=False)
+        with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",match):
+            outputs=[]
+            for i in range(14):
+                pose=np.array([i*.06,0.,0.])
+                tick=(i+1)*100_000_000
+                fit=review.update(pool,None,None,None,pose,tick,np.full((1,3),i),{})
+                pool.submit(lambda:None).result(timeout=2)
+                if fit is not None:
+                    outputs.append(i)
+                    np.testing.assert_allclose(fit,pose+[.04,0.,0.])
+            self.assertEqual(len(outputs),1)
+            self.assertLessEqual(outputs[0],10)
+
+    def test_scene_needs_three_recent_votes_without_a_floor_conflict(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        with ThreadPoolExecutor(1) as pool:
+            for bad in (False,True):
+                review=RouteReview()
+                def match(fix,raw,seed,*args):
+                    return seed+[.25,0.,0.],dict(support=.98,wide=True,scene=dict(reason="MATCH"))
+                with patch("as2_agent.inspection.route_review85.register",match):
+                    accepted=[]
+                    for i in range(9):
+                        if bad and i%4==0:
+                            review.reset()
+                        pose=np.array([i*.04,0.,0.])
+                        diag={}
+                        fit=review.update(pool,None,None,None,pose,(10+i)*10**8,np.zeros((1,3)),diag)
+                        pool.submit(lambda:None).result(timeout=2)
+                        if fit is not None:
+                            self.assertGreaterEqual(diag["alignment85"]["votes"],3)
+                            accepted.append(i)
+                    self.assertEqual(len(accepted),0 if bad else 1)
+
+    def test_moving_scene_uses_capture_pose_and_discards_a_contradictory_vote(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from as2_agent.inspection.route_review85 import RouteReview
+        from as2_agent.localization.map86 import compose
+        review=RouteReview()
+        shift=np.array([.29,-.12,.04])
+        def match(fix,raw,seed,*args):
+            offset=shift if raw[0,0]!=2 else shift+[0.,.12,0.]
+            return compose(offset,seed),dict(support=.96,wide=True,scene=dict(reason="MATCH"))
+        with ThreadPoolExecutor(1) as pool,patch("as2_agent.inspection.route_review85.register",match):
+            for i in range(10):
+                pose=np.array([i*.055,i*.015,.3+i*.012])
+                stamp=(10+i)*100_000_000
+                raw=np.full((1,3),i)
+                fit=review.update(pool,None,None,None,pose,stamp,raw,{})
+                pool.submit(lambda:None).result(timeout=2)
+                self.assertIsNone(review.update(pool,None,None,None,pose,stamp,raw,{}))
+                if i<9:
+                    self.assertIsNone(fit)
+                else:
+                    np.testing.assert_allclose(fit,compose(shift,pose),atol=1.e-6)
+
     def test_large_shift_requires_two_votes_with_fresh_scan_and_clearer_floor(self):
         from concurrent.futures import ThreadPoolExecutor
         from as2_agent.inspection.route_review85 import RouteReview
@@ -225,6 +502,59 @@ class CommonRegistration(unittest.TestCase):
 
 
 class CommonVisits(_VisitFixture,unittest.TestCase):
+    def test_manoeuvres_continue_to_request_observations_but_protect_bindings(self):
+        self.point_mode([3.,0.,0.])
+        m=self.m
+        local=m.route80.local
+        for holder,attr,phase in ((local,"back","BACK"),(local,"turn_start","TURN"),
+                                  (local.passage,"narrow","NARROW"),(m.route80.side,"anchor","SIDE"),
+                                  (m.turn_recovery,"active","RECOVERY")):
+            with patch.object(holder,attr,object()):
+                self.assertEqual(m.review_guard(.0),phase)
+        self.assertEqual(m.review_guard(.30),"TURN")
+        m.door_view=SimpleNamespace(lock=True)
+        self.assertEqual(m.review_guard(.0),"DOOR")
+        m.door_view=None
+        self.assertIsNone(m.review_guard(.0))
+
+    def test_ambiguous_scan_does_not_rebind_destination_or_start_recovery(self):
+        fix=self.point_mode([3.,0.,0.])
+        for _ in range(14):
+            self.point_tick()
+        point=self.m.point_visit
+        fix.reference=(None,None,None,None,dict(zones={"MEETING":dict(polygon=[])}))
+        start,goal=point.start.copy(),point.destination.copy()
+        def fit(fix,raw,seed,*args):
+            return seed+[.03,.05,.01],dict(wide=False,support=.99,held_axis_deg=127.5)
+        with patch("as2_agent.inspection.route_review85.register",fit):
+            for _ in range(16):
+                self.xy[0]+=.015
+                self.point_tick()
+                self.m.review_pool.submit(lambda:None).result(timeout=2)
+        self.assertFalse(self.m.corrections)
+        self.assertFalse(self.m.recovery_log)
+        self.assertGreater(point.registration.stats["rejected"]["AMBIGUOUS_SHIFT"],1)
+        np.testing.assert_array_equal(point.start,start)
+        np.testing.assert_array_equal(point.destination,goal)
+        np.testing.assert_allclose(self.m.last_pose,self.xy)
+
+    def test_drift_stops_before_using_old_plan_then_restores_same_destination(self):
+        fix=self.point_mode([3.,0.,0.])
+        for _ in range(16):p=self.point_tick()
+        self.assertTrue(p["valid"])
+        self.m.point_visit.registration.relocate="MAP_DRIFT"
+        self.assertFalse(self.point_tick()["valid"])
+        self.assertEqual(self.m.phase,"RELOCALIZING")
+        self.assertIsNone(self.m.route)
+        self.assertIsNone(self.m.point_visit.origin)
+        self.assertIsNotNone(fix.review)
+        for _ in range(20):p=self.point_tick()
+        self.assertTrue(p["valid"])
+        self.assertEqual(fix.register.call_count,2)
+        self.assertIsNone(self.m.point_visit.registration.relocate)
+        self.assertEqual(self.m.recovery_log[-1]["status"],"RESTORED")
+        np.testing.assert_allclose(self.m.point_visit.destination,[3.,0.])
+
     def test_all_fixed_goals_use_the_same_background_correction(self):
         from as2_agent.inspection.assets85 import POINT_GOALS
         from as2_agent.inspection.station85 import Station
@@ -236,12 +566,15 @@ class CommonVisits(_VisitFixture,unittest.TestCase):
                 fix=self.point_mode([2.,0.,0.])
                 for _ in range(12):
                     self.point_tick()
-                fix.reference=(None,None,None,None,{})
+                fix.reference=(None,None,None,None,dict(zones={"MEETING":dict(polygon=[])}))
                 def fit(fix,raw,seed,*args):
                     return seed+[0.,.055,0.],dict(wide=False,support=.95)
                 with patch("as2_agent.inspection.route_review85.register",fit):
                     for _ in range(9):
                         self.point_tick()
+                        self.m.review_pool.submit(lambda:None).result(timeout=2)
+                self.assertIsNot(self.m.pool,self.m.review_pool)
+                self.assertGreaterEqual(self.m.result()["alignment85"]["completed"],2)
                 self.assertEqual([c["method"] for c in self.m.corrections],["SCAN_3D"])
                 np.testing.assert_allclose(self.m.last_pose,[0.,.055,0.])
                 np.testing.assert_allclose(self.m.point_visit.destination,[2.,-.055])

@@ -292,6 +292,7 @@ class PatchHistory:
 
 class Strict32:
     native64 = _labels64 is not None
+    front_pool = None
 
     def __init__(self, *, filter_body=False, corner_review=False, near72=True):
         self.near72 = near72
@@ -353,6 +354,13 @@ class Strict32:
         if self.corner_review:
             from corner63 import review
             from range64 import segment, EdgeViews
+            # The front test depends only on immutable raw points. Only the
+            # original scan owner updates edge history and confirmation streaks.
+            front_job = None
+            if (self.front_pool is not None and self.front73 and self.near72
+                    and rays is not None and plane is not None and len(p)>=4096):
+                from near72 import front_streak
+                front_job=self.front_pool.submit(front_streak,p,rays)
             if rays is not None and pose is not None:
                 if self.views64 is None:
                     self.views64 = EdgeViews()
@@ -366,7 +374,8 @@ class Strict32:
                 stats["near_checked72"] = True
                 masks = [("near72", extra)]
                 if self.front73:
-                    masks.append(("front73", front_streak(p,rays) & ~edge & ~extra))
+                    front=front_job.result() if front_job is not None else front_streak(p,rays)
+                    masks.append(("front73", front & ~edge & ~extra))
                 for key,mask in masks:
                     if not mask.any():
                         continue
@@ -475,7 +484,17 @@ class Strict32:
                 if raw_ij.min() < 0 or raw_ij.max() >= N:
                     self.reset()
                     raise ValueError("OUTSIDE_GRID32")
-                code, inv = np.unique(raw_ij[:, 0] * N + raw_ij[:, 1], return_inverse=True)
+                packed = raw_ij[:,0]*N + raw_ij[:,1]
+                if len(g)>=4096:
+                    # Integer raster codes have a bounded domain. Preserve
+                    # np.unique ordering and the exact per-return membership.
+                    offset=int(packed.min())
+                    bins=packed-offset
+                    used=np.bincount(bins)>0
+                    code=np.flatnonzero(used)+offset
+                    inv=used.cumsum()[bins]-1
+                else:
+                    code, inv = np.unique(packed,return_inverse=True)
                 ij = np.column_stack((code // N, code % N))
                 body = (abs(ij[:, 0] - MID) <= BODY_I) & (abs(ij[:, 1] - MID) <= BODY_J)
                 ok = len(g) >= MIN_POINTS and count >= CONFIRM_FRAMES

@@ -6,10 +6,14 @@ from types import SimpleNamespace
 import numpy as np
 
 from as2_agent.inspection.departure85 import MOVES
-from as2_agent.navigation.grid50 import PASSAGE, rot, wrap
+from as2_agent.navigation.grid50 import D, PASSAGE, rot, wrap
 from as2_agent.navigation.lattice50 import corridor56, layers, sweep
 from as2_agent.navigation.recovery57 import yaw_path
 from as2_agent.inspection.semantic85 import project_fixed
+from as2_agent.navigation.tune63 import REVERSE_SHORT_PROBE, reverse_reach
+
+
+SHORT_RETREATS_M = (.05, .075, .10, .125, .15, .175)
 
 
 class TurnRecovery:
@@ -39,7 +43,8 @@ class TurnRecovery:
             self.retreat=None
 
     @staticmethod
-    def preview(scene,mode,length,angle,odom,destination,radius,*,allow_exit=False,aim=None):
+    def preview(scene,mode,length,angle,odom,destination,radius,*,allow_exit=False,aim=None,
+                rank_clearance=False):
         delta=np.asarray(MOVES[mode][0])*length
         end=odom[:2]+rot(odom[2])@delta
         outside=np.linalg.norm(end-destination)>radius
@@ -53,7 +58,35 @@ class TurnRecovery:
         arc[:,:2]+=rot(scene.yaw)@delta
         if sweep(scene,arc)!='CLEAR' or corridor56(scene,arc)<PASSAGE:
             return 'TURN_STILL_BLOCKED'
+        if rank_clearance:
+            # Turning changes which 5 cm cell receives the same return.
+            # Prefer a pivot with one cell to spare, without vetoing a tight fit.
+            for body,hits in layers(scene,arc):
+                body.minimum=D
+                if body.blocked(hits,PASSAGE/2):
+                    return 'TIGHT'
         return 'REPLAN_OUTSIDE' if outside else 'CLEAR'
+
+    @classmethod
+    def home_retreat(cls,scene,angle,odom,destination,radius,status):
+        candidates=status['reverse_candidates']=[]
+        fallback=None
+        for distance in (*SHORT_RETREATS_M,MOVES['BACKUP'][1]):
+            # Keep the stop allowance inside the same return area. The
+            # standard short rear proof checks up to 22 cm, including braking.
+            reach=reverse_reach(distance,REVERSE_SHORT_PROBE)
+            stop=odom[:2]-rot(odom[2])[:,0]*reach
+            if np.linalg.norm(stop-destination)>radius:
+                result='OUTSIDE_STATION'
+            else:
+                result=cls.preview(scene,'BACKUP',distance,angle,odom,destination,radius,
+                                   rank_clearance=True)
+            candidates.append(dict(distance_m=distance,reach_m=reach,result=result))
+            if result=='CLEAR':
+                return distance
+            if result=='TIGHT' and fallback is None:
+                fallback=distance
+        return fallback
 
     @staticmethod
     def front_contact(scene,angle):
@@ -103,6 +136,8 @@ class TurnRecovery:
             goal=SimpleNamespace(target=waypoint,range_m=reach,standoff=0.)
             attempt=copy(scene)
             attempt.departure85=mode
+            if reverse and not allow_exit:
+                attempt.short_probe85=True
             may_exit=allow_exit and reverse and self.fixed is not None
             def preview(length):
                 angle=wrap(entry_modes[mode]-pose[2]) if entry_modes else diag['heading85']
@@ -111,11 +146,19 @@ class TurnRecovery:
 
             # A clear turn may lie between a front jamb and a rear corner.
             # Find it before constructing the distance, speed and brake proof.
-            if may_exit and not self.active and self.retreat is None:
-                if preview(step)=='TURN_STILL_BLOCKED':
-                    for cm in (17.5,15,12.5,10,7.5,5):
-                        if preview(cm/100)!='TURN_STILL_BLOCKED':
-                            attempt.reverse_limit85=cm/100
+            if reverse and not self.active and self.retreat is None:
+                if not allow_exit:
+                    length=self.home_retreat(scene,diag['heading85'],odom,point.destination,radius,status)
+                    if length is None:
+                        results={c['result'] for c in status['reverse_candidates']}
+                        checks[mode]=('TURN_STILL_BLOCKED' if 'TURN_STILL_BLOCKED' in results
+                                      else 'OUTSIDE_STATION')
+                        continue
+                    attempt.reverse_limit85=length
+                elif may_exit and preview(step)=='TURN_STILL_BLOCKED':
+                    for distance in reversed(SHORT_RETREATS_M):
+                        if preview(distance)!='TURN_STILL_BLOCKED':
+                            attempt.reverse_limit85=distance
                             break
             if reverse and self.retreat is not None:
                 origin,length,origin_seq=self.retreat
@@ -153,6 +196,12 @@ class TurnRecovery:
                     continue
                 length=planner.local.back.length if reverse else step
                 checks[mode]=preview(length)
+                if reverse and not allow_exit:
+                    # A restarted leg may have coasted or changed bearing.
+                    stop=odom[:2]-rot(odom[2])[:,0]*attempt.probe58
+                    status['brake_radius_m']=round(float(np.linalg.norm(stop-point.destination)),4)
+                    if np.linalg.norm(stop-point.destination)>radius:
+                        checks[mode]='OUTSIDE_STATION'
                 # A future pivot is useful for choosing a shorter distance,
                 # but a front obstruction can take several scans to clear.
                 # Only the current rear strip has been verified.

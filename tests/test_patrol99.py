@@ -945,7 +945,8 @@ class PatrolTest(unittest.TestCase):
             self.assertEqual(result["status"],"done")
             self.assertEqual(result["steps"][0]["result"]["radius_m"],.30)
             visit.assert_called_once_with({},"HOME","visit",agent.video.interface,agent.video.domain,
-                                         live=True,atlas=ROOT,home_id=lab.dataset_id(home))
+                                         live=True,atlas=ROOT,home_id=lab.dataset_id(home),
+                                         recovery_model=agent.model)
             visit.reset_mock()
             for command in ("不要返回固定点","怎么返回定好的返回地点","回到返回点吗","检查小车数量并返回固定点"):
                 self.assertEqual(lab.agent_task(agent,command)["status"],"stopped")
@@ -1710,6 +1711,70 @@ class ArrivalEvidence(unittest.TestCase):
             change.start()
             self.addCleanup(change.stop)
 
+    def test_inventory_location_question_visits_all_three_in_order(self):
+        from as2_agent.agent.runner import Agent
+        from unittest.mock import Mock,patch
+        from as2_agent.inspection import finder85
+        from as2_agent.inspection import lab85
+        lab85.authorize.return_value = 'station_auto'
+        stations = ['EXT-A-C','EXT-B-C','EXT-C-C']
+        for name in stations:
+            self.data['stations'][name] = [1.,2.,0.]
+        def visit(data, station, operation, interface, domain, **kwargs):
+            return [dict(f,station=station) for f in self.batch],dict(outcome='OBSERVED',samples=3)
+        self.session.side_effect = visit
+        self.judge.return_value = dict(status='OK',count=1)
+        agent = Agent(Mock(),self.out,"as2",allow_motion=True)
+        agent.lab_atlas = self.out
+        agent.model.reply.return_value = '{"tool":"inspect_lab","zones":["EXT-A","EXT-B","EXT-C"]}'
+        agent.call = Mock(side_effect=AssertionError('unexpected generic search'))
+        for command in ('检查三个灭火是不是还在原地','检查三个灭火器是不是还在原地'):
+            with self.subTest(command=command), patch.object(finder85,'capture',side_effect=AssertionError('unexpected manual capture')):
+                self.session.reset_mock()
+                result = agent.ask(command)
+                self.assertEqual(result['status'],'done',result)
+                self.assertEqual(result['command'],command)
+                self.assertEqual([c.args[1] for c in self.session.call_args_list],stations)
+                self.assertTrue(all(c.kwargs['live'] for c in self.session.call_args_list))
+                step, = result['steps']
+                self.assertEqual(step['result']['extinguishers']['count'],3)
+                self.assertEqual(len(step['result']['arrival_photos']),3)
+
+    def test_asset_location_does_not_override_stationary_instructions(self):
+        from as2_agent.agent.runner import Agent
+        from unittest.mock import Mock,patch
+        from as2_agent.inspection import lab85
+        agent = Agent(Mock(),self.out,"as2",allow_motion=True)
+        agent.lab_atlas = self.out
+        agent.model.reply.return_value = '{"tool":"inspect_lab","zones":["EXT-B"]}'
+        for command,manual in [('看看红箱旁的灭火器是否还在原地',False),
+                               ('原地检查红箱旁的灭火器是否还在原地',True),
+                               ('只读检查红箱旁的灭火器还在原地',True),
+                               ('只看当前画面，检查第二处灭火器是不是还在原地',True),
+                               ('在原地检查第二处灭火器',True)]:
+            with self.subTest(command=command), patch.object(lab85,'inspection',return_value=(
+                    self.out,dict(zones={},completed=[],pending=1,mismatches=0,status='PARTIAL'))) as run:
+                agent.ask(command)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0],['EXT-B'])
+                self.assertEqual(run.call_args.kwargs['manual'],manual)
+                self.assertEqual(run.call_args.kwargs['move'],not manual)
+        self.session.assert_not_called()
+
+    def test_short_form_does_not_expand_an_unrelated_task_or_authorize_extra_stops(self):
+        from as2_agent.agent.runner import Agent
+        from unittest.mock import Mock
+        from as2_agent.inspection import lab85
+        agent = Agent(Mock(),self.out,"as2",allow_motion=True)
+        agent.model.reply.return_value = '{"tool":"inspect_lab","zones":["EXT-A"]}'
+        for cmd in ('检查三个灭火系统','检查灭火装置是否还在原地','找一具红色灭火器'):
+            self.assertIsNone(lab85.agent_task(agent,cmd))
+        for cmd in ('不要检查三个灭火是不是还在原地','检查三个灭火是不是还在原地'):
+            result = lab85.agent_task(agent,cmd)
+            self.assertIsNotNone(result)
+            self.assertEqual(result['status'],'stopped')
+        self.session.assert_not_called()
+
     def test_agent_checks_robot_with_same_point_visit_and_saves_photo(self):
         from as2_agent.agent.runner import Agent
         from unittest.mock import Mock
@@ -1860,6 +1925,26 @@ class ArrivalEvidence(unittest.TestCase):
         (folder/photo['path']).unlink()
         with self.assertRaises(ValueError):
             self.run_visit(resume=folder)
+
+    def test_blocked_device_view_needs_visible_inventory_and_valid_station(self):
+        for f in self.batch:
+            f["pose"]=[1.02,2.,.35]
+        self.session.return_value=(self.batch,dict(station="CART-C",outcome="OBSERVED",
+                                                   samples=3,blocked_view85=True,cart_entry_m=.2))
+        for count,status in ((2,"OK"),(1,"MISMATCH"),(0,"UNKNOWN"),(None,"UNKNOWN")):
+            self.judge.return_value=dict(status="OK" if count==2 else "MISMATCH" if count is not None else "UNKNOWN",
+                                          count=count,reason="画面不完整" if count is None else "三帧核对",
+                                          count_source="VISUAL_INVENTORY")
+            folder,result=self.run_visit()
+            row=result["zones"]["CART"]
+            self.assertEqual(row["status"],status)
+            self.assertEqual(row["count"],count or None)
+            self.assertIn((folder/row["arrival_photo"]["path"]).read_bytes(),[f["jpeg"] for f in self.batch])
+        self.batch[0]["pose"]=[1.02,2.,1.3]
+        self.judge.reset_mock()
+        _,result=self.run_visit()
+        self.assertEqual(result["zones"]["CART"]["status"],"UNREACHED")
+        self.judge.assert_not_called()
 
     def test_remote_or_incomplete_view_cannot_count_as_arrival(self):
         for field,bad in [('pose',[0,0,0]),('pose',[1,2,.3]),('station','START'),('jpeg',None),('sensor_time',124)]:

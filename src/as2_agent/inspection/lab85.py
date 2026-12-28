@@ -26,6 +26,25 @@ HALT={"LOCALIZATION_LOST","POSE_CONFLICT","POSE_JUMP","MAP_RESET","SESSION_ERROR
 INSPECT_VERB=r"检查|巡查|巡检|清点|盘点|核查|数一下|检车|看看|查看"
 EXT_LANDMARKS={"EXT-A":r"路锥|锥桶|雪糕筒","EXT-B":r"红色?箱|红色?消防箱","EXT-C":r"白色?门"}
 
+# Only an asset's location predicate can qualify 原地. A separate 原地检查
+# or 只读 remains a restriction on the robot, even in the same sentence.
+ASSET_LOCATION=re.compile(
+    r"(?P<asset>灭火器[ABCabc]?|小车|机器人|[三3][个具处]灭火)"
+    r"(?P<state>(?:现在|目前)?(?=是不是|是否|都|还|仍|依然|在不)"
+    r"(?:是不是|是否)?(?:都|还|仍然?|依然){0,2}(?:在不)?在)"
+    r"原地(?=$|[，,。！!、；;]|并|然后|以及)")
+
+
+def inspection_text(command):
+    """Keep the original turn for reporting and normalize only inventory questions."""
+    text="".join(command.split())
+    def location(match):
+        asset=match["asset"]
+        if asset.endswith("灭火"):
+            asset+="器"
+        return asset+match["state"]+"原来的位置"
+    return ASSET_LOCATION.sub(location,text)
+
 
 def room_task(command):
     text=re.sub(r"\s+|机器人","",command)
@@ -38,7 +57,7 @@ def room_task(command):
 
 def requested(command):
     """Check a single site inspection grant independently of the generated command."""
-    text=re.sub(r"\s+","",command)
+    text=inspection_text(command)
     if (not re.search(INSPECT_VERB,text)
             or re.search("不要|无需|别|不许|不能|能不能|可以吗|是否能|能否|不动|不移动|不用|暂不|不走|"
                          "不(?:巡检|检查|清点|巡查|盘点|核查|查看|看)|勿|演示|只说|预演|暂停|取消|停止|禁止|不准|"
@@ -220,8 +239,17 @@ def make_station(cfg,a):
             door=data["zones"]["MEETING"]["door"] if expected=="MEETING-C" else None
             station.wall_map=sem.WallMap(snap.walls,snap.lo,fine=ref[2],origin=ref[3],
                                         floor=snap.floor,door=door)
+            from types import SimpleNamespace
+            station.rear_atlas85=SimpleNamespace(distance=snap.navigation_floor(expected=="MEETING-C"),
+                                                 lo=snap.lo,fine_grid=ref[2:4])
+            previous=a.lab_scratch/"previous_floor.json"
+            if previous.is_file():
+                station.previous_floor85=json.loads(previous.read_text())
             from as2_agent.inspection.atlas_ui85 import PatrolLayer
             station.display_atlas=PatrolLayer(snap,goal)
+            if (a.lab_scratch/"recovery.enabled").is_file():
+                from as2_agent.inspection.recovery_advice85 import RecoveryAdvice
+                station.advice=RecoveryAdvice(a.lab_scratch,expected,station.display_atlas)
         from as2_agent.localization.map86 import HOME
         fix=CartFix(station.pool,ref,archive=HOME/"start99")
         print("采集前加载巡检定位参考图。",flush=True)
@@ -238,7 +266,22 @@ def make_station(cfg,a):
     return station
 
 
-def station_session(data,station,operation,interface,domain,live=False,*,atlas=None,auto_station=False,home_id=None):
+# One-shot handoff within the running agent. Never load evidence from a report.
+_last_floor85=None
+
+
+def _review_export(folder,recording):
+    try:
+        from as2_agent.app.media66 import export
+        print("已停稳，正在导出本次巡检视频和动图。",flush=True)
+        export(folder,recording["interval_s"],recorded=not recording.get("error"))
+    except Exception as exc:
+        print("媒体导出失败，可用 --export-media 重试",str(exc)[:200],flush=True)
+
+
+def station_session(data,station,operation,interface,domain,live=False,*,atlas=None,auto_station=False,home_id=None,media=None,
+                    recovery_model=None):
+    global _last_floor85
     if not sys.stdin.isatty():
         raise ValueError("设备任务需要本机交互终端。")
     scope=None
@@ -257,7 +300,14 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
          "--leg-filter","--corner-review","--width","720","--imgsz","640"]
     folder=ROOT/"runs"/("AS2_R6_63_mission_"+token)
     with tempfile.TemporaryDirectory(prefix="as2-lab-",dir="/dev/shm") as tmp:
+        previous,_last_floor85=_last_floor85,None
+        key=(atlas.resolve(),interface,domain,data["revision"]) if live and atlas is not None and scope else None
+        if key and previous and previous[0]==key:
+            (Path(tmp)/"previous_floor.json").write_bytes(previous[1])
         env=dict(os.environ,AS2_LAB_SNAPSHOT=dataset_id(data),AS2_LAB_SCRATCH=tmp)
+        env.pop("AS2_REVIEW_EXPORT85",None)
+        if key and media is not None:
+            env["AS2_REVIEW_EXPORT85"]=token
         env.pop("AS2_PATROL_ATLAS",None)
         env.pop("AS2_CART_VISIT",None)
         env.pop("AS2_STATION_VISIT",None)
@@ -275,7 +325,9 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
             print(f"前往 {station}。请让笨笨保持静止。自动定位成功且路线可通行后将起步，S 或空格停止，Q 退出。",flush=True)
         if atlas is not None:
             env["AS2_PATROL_ATLAS"]=str(atlas.resolve())
-        code=subprocess.run(cmd,cwd=ROOT,env=env).returncode
+        from as2_agent.inspection.recovery_advice85 import serving
+        with serving(Path(tmp),recovery_model if key else None):
+            code=subprocess.run(cmd,cwd=ROOT,env=env).returncode
         if code:
             from as2_agent.agent.runner import mission_error
             raise RuntimeError(mission_error(folder,live))
@@ -285,6 +337,9 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
                 or result["revision"]!=data["revision"] or summary["preview"]!= (not live)):
             raise RuntimeError("任务记录与本次请求不一致。")
         result["run_id"]=token
+        recording=summary.get("recording66") or {}
+        if media is not None and recording.get("review_export85"):
+            media.submit(_review_export,folder,recording)
         if result.get("multi_view85"):
             multi=result["multi_view85"]
             print("联合定位",multi["reason"],"保留方向数",multi["count"],
@@ -306,6 +361,10 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
                     frames.append(dict(image=im,jpeg=sample["jpeg"].tobytes(),station=site,pose=sample["pose"].tolist(),
                                        sensor_time=int(sample["stamp_ns"]),
                                        points=sample["points"],captured_at=str(sample["captured_at"].item())))
+        saved=Path(tmp)/"stopped_floor.json"
+        if (key and result["outcome"]=="OBSERVED" and frames and not result.get("sample_error")
+                and saved.is_file()):
+            _last_floor85=(key,saved.read_bytes())
         return frames,result
 
 
@@ -579,7 +638,7 @@ def _store_originals(folder,frames):
 
 def station_arrival(batch,info,goal,station,*,door=None,source_pose=None,data=None):
     """Only the stopped, registered visit burst may supply the front-page image."""
-    from as2_agent.inspection.pose85 import ARRIVAL_RAD,arrival_radius,station_error
+    from as2_agent.inspection.pose85 import arrival_radius,blocked_view,heading_limit,station_error
     room=info.get("room85")
     if room and room.get("anchor"):
         from as2_agent.inspection.meeting85 import arrival
@@ -589,6 +648,8 @@ def station_arrival(batch,info,goal,station,*,door=None,source_pose=None,data=No
         return None
     entry=info.get("cart_entry_m" if station=="CART-C" else "station_entry_m")
     radius=arrival_radius(station,entry,atlas=True)
+    stopped_view=(info.get("blocked_view85") is True and info.get("station")==station
+                  and radius>arrival_radius(station,atlas=True))
     view=None
     if info.get("door85") is not None:
         from as2_agent.inspection.doorway85 import DoorView
@@ -609,7 +670,8 @@ def station_arrival(batch,info,goal,station,*,door=None,source_pose=None,data=No
         last=stamp
         target=goal if view is None else [*view.target[:2],view.heading(pose)]
         errors=station_error(pose,target)
-        if errors[0]>radius or abs(errors[1])>ARRIVAL_RAD:
+        if errors[0]>radius or (abs(errors[1])>heading_limit(station)
+                and not (stopped_view and blocked_view(station,errors[1]))):
             return None
         # station_session decoded these exact JPEG bytes. Rank the centre of
         # the view so sharp edges of the robot housing do not dominate.
@@ -625,14 +687,17 @@ def cart_arrival(batch,info,goal):
     return station_arrival(batch,info,goal,"CART-C")
 
 
-def navigate_station(data,station,video,model,*,live,atlas=None,auto_station=False,home_id=None):
+def navigate_station(data,station,video,model,*,live,atlas=None,auto_station=False,home_id=None,media=None):
     """Release the camera and model before handing the station to the drive process."""
     video.close()
     video.model=None
     model.unload()
     options={}
+    if live and atlas is not None:
+        options["recovery_model"]=model
     if atlas is not None:options["atlas"]=atlas
     if auto_station:options["auto_station"]=True
+    if media is not None:options["media"]=media
     if home_id:options["home_id"]=home_id
     return station_session(data,station,"visit",video.interface,video.domain,live=live,**options)
 
@@ -682,6 +747,12 @@ def inspection(zones,model,video,*,move=False,manual=False,resume=None,preview=T
                     daily_dir=folder.parent/"daily" if move or manual else None)
     cache={}
     def acquire(zone):
+        # Join the stopped export before leaving this zone, including on
+        # cancellation or a failed visual review. Never compete with motion.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as media:
+            return collect(zone,media)
+    def collect(zone,media):
         if manual:
             from link43 import xyz
             if multi_point:
@@ -727,6 +798,7 @@ def inspection(zones,model,video,*,move=False,manual=False,resume=None,preview=T
             point_visit=scope in ("cart_auto","station_auto")
             batch,info=navigate_station(data,station,video,model,live=move,
                                         auto_station=point_visit,
+                                        media=media if point_visit else None,
                                         atlas=base if atlas is not None else None)
             visits.append(info)
             if info["outcome"] in HALT:return [],dict(outcome=info["outcome"],visits=visits)
@@ -758,6 +830,13 @@ def inspection(zones,model,video,*,move=False,manual=False,resume=None,preview=T
                 return samples,dict(mode=mode,visits=visits,outcome="EXTERIOR_ONLY")
             cache[zone]=decide(zone,samples,model,video.detect,data,view_cache,room_check=room_check,
                                **({"entered":True} if entered else {}))
+            if info.get("blocked_view85") and zone!="MEETING":
+                # An off-axis empty frame cannot establish that equipment
+                # was removed. Preserve the original photo for human review.
+                item=cache[zone]
+                if item.get("count")==0:
+                    item.update(status="UNKNOWN",count=None,reason="当前视角未见设备，无法确认区域空置")
+                item["reason"]="转向受阻，已在观察区停稳取景。"+item.get("reason","")
             if room:
                 from as2_agent.inspection.meeting85 import describe
                 describe(cache[zone],room)
@@ -778,7 +857,8 @@ def inspection(zones,model,video,*,move=False,manual=False,resume=None,preview=T
 
 
 def agent_inspect(agent,command,zones,*,require_home=False):
-    manual="原地" in command or "只读" in command
+    manual=bool(re.search(r"原地|只读|(?:只|仅)(?:看|用|根据|从)(?:当前|现在|眼前)?的?(?:画面|镜头|照片)",
+                          inspection_text(command)))
     if not agent.allow_photo or not (manual or agent.allow_motion!=agent.motion_preview):
         raise ValueError("原地检查需要 --allow-photo，定点预演需要 --motion-preview，实机巡检需要 --allow-motion。")
     agent.inspection_active=True
@@ -827,7 +907,7 @@ def agent_return_home(agent):
 def agent_task(agent,command):
     from as2_agent.agent.runner import unique_fields
     from as2_agent.skills.follow_skill85 import validate_follow,run_follow
-    text="".join(command.split())
+    text=inspection_text(command)
     site=bool(re.search(INSPECT_VERB,text)
               and re.search("实验室|小车|机器人|灭火器|会议室",text))
     follow=bool(re.search("跟随|跟着|跟上",text) and (agent.allow_motion or agent.motion_preview or agent.allow_preview))
@@ -855,6 +935,7 @@ def agent_task(agent,command):
             prompt=("你负责选择工具。任务模式为"+mode+"。"
                     '取消、否定、询问操作方法、条件指令或地点不符时输出 {"tool":"done"}。'
                     "巡检实验室指全部六处。路锥旁是灭火器A，红箱旁是B，白门旁是C。"
+                    "核实设备是否还在原来的位置属于巡检，检查三具灭火器要覆盖三个点位。"
                     "单项或多项都可以检查。检查有没有人、灯开没开是明确的检查任务。"
                     "用户无需提供答案或画面。若用户要检查、清点、查看下列地点中的设备、人员或照明，"
                     +json.dumps(allowed,ensure_ascii=False)+"，请调用巡检工具。"
@@ -867,7 +948,7 @@ def agent_task(agent,command):
             prompt=('只输出JSON对象。单独跟随用 {"tool":"follow_described_person","target":"目标衣着及人物描述原文"}，'
                     '保留“穿”和“的人”。仅根据用户给出的衣着配饰指定目标，不自行判断谁可疑。')
             prompt+='取消、否定、假设、询问方法、条件或不确定的请求用 {"tool":"done"}。'
-        raw=agent.model.reply([dict(role="system",content=prompt),dict(role="user",content=command)],prefix='{"tool":"')
+        raw=agent.model.reply([dict(role="system",content=prompt),dict(role="user",content=text if site else command)],prefix='{"tool":"')
         action=json.loads(raw,object_pairs_hook=unique_fields)
         print("本机 Qwen 已选择工具",action,flush=True)
         if follow and not site:
@@ -890,7 +971,7 @@ def agent_task(agent,command):
             record.update(status="done" if arrived else "stopped",
                           answer="笨笨已进入返回区并停稳。" if arrived else "返程未完成，原因 "+station_reason(result)+"。")
             return record
-        result=agent_inspect(agent,text,zones,**({"require_home":True} if home else {}))
+        result=agent_inspect(agent,command,zones,**({"require_home":True} if home else {}))
         ext=result.get("extinguishers")
         detail=""
         if ext:
