@@ -27,4 +27,4 @@ export PYTHONPATH=src:core:.
 
 ## 发布前
 
-检查 [SECURITY.md](SECURITY.md) 和 [NOTICE.md](NOTICE.md)，只提交源代码、说明文档、依赖清单与必要的测试数据。以新克隆的目录复跑离线验证。不要把个人环境、原仓库历史、默认实验室底图或拍摄素材加入提交。
+检查 [SECURITY.md](SECURITY.md) 和 [NOTICE.md](NOTICE.md)，只提交源代码、说明文档、依赖清单与必要的测试数据。
