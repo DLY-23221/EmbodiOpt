@@ -50,6 +50,13 @@
 | 最近四次绕行反馈 | 当前站点任务中记录已选方向、净位移、转角、耗时和结束原因，供下一次绕行参考 | [绕行反馈](../src/as2_agent/inspection/recovery_advice85.py) |
 | 到站观测和任务结果 | 巡检记录写入单次 HTML 明细与每日 CSV，便于人工核对 | [巡检记录](../src/as2_agent/inspection/report85.py) |
 
+## 任务管理与技能复核
+
+[MCP 服务](../src/as2_agent/agent/mcp_server.py)与本地 Agent 共用 [Harness](../src/as2_agent/agent/harness.py) 的任务记录。本机领取任务时确定执行权限。[跨任务记忆](../src/as2_agent/agent/memory.py)按地图和站点汇总历史访问，供[任务复盘](../src/as2_agent/agent/review.py)使用。
+
+- [选路对照](../src/as2_agent/agent/evolution.py)在历史场景中比较参数，保留离线报告。
+- [绕行技能优化](../src/as2_agent/agent/skill_evolution.py)在显式启用云端后提交筛选过的训练摘要。本机模型对比新旧规则，独立验证集留在本地。[指定版本发布](harness.md#发布已评审的指定版本)会重新核验候选，下一次本站任务才会读取新版本。每次绕行仍须通过实时运动复核。
+
 ## 地图与数据
 
 - [建图](../src/as2_agent/mapping/) 包括连续采集、GLIM 配准、三维和二维占据、地图清理及语义区域标注。

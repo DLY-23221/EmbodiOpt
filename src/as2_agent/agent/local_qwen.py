@@ -10,7 +10,7 @@ from PIL import Image
 
 from follow.selection import Qwen, parse_choice
 
-MODEL = Path(__file__).resolve().parents[3] / "weights" / "Qwen3.5-4B"
+MODEL = Path(os.environ.get("AS2_QWEN_DIR") or Path(__file__).resolve().parents[3] / "weights" / "Qwen3.5-4B")
 
 
 class LocalModel:

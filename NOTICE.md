@@ -8,6 +8,7 @@
 | CycloneDDS | [随附许可](sdk/vendor/LICENSE-CycloneDDS.txt) |
 | YOLO 和 ReID | [模型来源](docs/sources.md) · [Ultralytics](docs/Ultralytics-AGPL-3.0.txt) · [Apache 2.0](docs/Apache-2.0.txt) |
 | Qwen3.5-4B | [模型来源与下载脚本](scripts/qwen35.py) · [文件摘要](scripts/qwen35.sha256) |
+| MCP Python SDK | [上游仓库](https://github.com/modelcontextprotocol/python-sdk) · [依赖版本](scripts/requirements-mcp.txt) |
 | LightGlue | [安装脚本与摘要](scripts/setup_lightglue96.sh) |
 | GLIM 及配套库 | [锁定的依赖清单](scripts/glim99.lock.json) · [构建脚本](scripts/setup_glim99.py) |
 

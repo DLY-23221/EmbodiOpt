@@ -6,6 +6,7 @@ when carrying coordinates across operations. Live footprint checks remain local.
 
 import argparse
 from copy import copy
+from dataclasses import dataclass
 import base64
 import hashlib
 import heapq
@@ -246,7 +247,7 @@ def teach(folder, station: str, pose, *, expected_revision=None) -> dict:
     return snap.save(snap.data)
 
 
-def _smooth_route(path, distance, preference, lo):
+def _smooth_route(path, distance, preference, lo, *, first_sigma=11.):
     """Round A* stair steps in arc length. Keep exact endpoints and doorway links."""
     from scipy.ndimage import gaussian_filter1d, distance_transform_edt
 
@@ -278,7 +279,7 @@ def _smooth_route(path, distance, preference, lo):
             out[[0,-1]]=xy[[0,-1]]
             return out
 
-        curve=blur(11.)
+        curve=blur(first_sigma)
         for sigma in (6.,4.,2.5,1.5,1.):
             ij=cells(curve)
             if np.any(ij<0) or np.any(ij>=distance.shape):
@@ -717,8 +718,29 @@ class StartBlocked(ValueError):
     """Located, but no verified connection to the ordinary planning grid."""
 
 
+# Offline experiments only. The live caller passes no shadow profile.
+SHADOW_PROFILES = {"MORE_SPACE": (2., 11.), "WIDER_BENDS": (1., 16.), "SPACE_AND_BENDS": (2., 16.)}
+SHADOW_BOUNDS = {"clearance_pct": (50,200), "sigma_cells": (6,18)}
+
+
+@dataclass(frozen=True)
+class ShadowTuning:
+    """Only the soft cost and initial smoothing kernel. All collision checks stay fixed."""
+    clearance_pct: int
+    sigma_cells: int
+
+    def __post_init__(self):
+        for key,(low,high) in SHADOW_BOUNDS.items():
+            value=getattr(self,key)
+            if type(value) is not int or not low<=value<=high:
+                raise ValueError("离线选路参数超出允许范围")
+
+    def weights(self):
+        return self.clearance_pct/100.,self.sigma_cells
+
+
 def plan(folder, start_pose, goal_pose, *, expected_revision=None, rolling=False,
-         avoid=(), start_grid=None, excluded=()) -> list[list[float]]:
+         avoid=(), start_grid=None, excluded=(), shadow_profile=None) -> list[list[float]]:
     """Eight-connected A* on the known floor. Return exact endpoints, no snapping."""
     snap = _Snapshot(folder, expected_revision)
     start = _numbers(start_pose, 3)[:2]
@@ -753,7 +775,11 @@ def plan(folder, start_pose, goal_pose, *, expected_revision=None, rolling=False
             marks[snap.index(_numbers(xy,2))]=0
         failed=cv2.distanceTransform(marks,cv2.DIST_L2,cv2.DIST_MASK_PRECISE)*CELL
         preference=np.minimum(preference,np.maximum(failed,CLEARANCE))
-    weights=1.+clearance_cost(preference)
+    if type(shadow_profile) is ShadowTuning:
+        factor,sigma=shadow_profile.weights()
+    else:
+        factor,sigma=(1.,11.) if shadow_profile is None else SHADOW_PROFILES[shadow_profile]
+    weights=1.+factor*clearance_cost(preference)
     cost, parent, queue = {}, {}, []
     # Run one multi-source search. The measured first leg is part of its
     # cost and cannot be rounded off by route smoothing or lookahead.
@@ -776,10 +802,10 @@ def plan(folder, start_pose, goal_pose, *, expected_revision=None, rolling=False
                 point=prev
             leg=roots[point]
             if leg is None:
-                path=_smooth_route([start, *reversed(route)],distance,preference,snap.lo)
+                path=_smooth_route([start, *reversed(route)],distance,preference,snap.lo,first_sigma=sigma)
             else:
                 prefix=[p.tolist() for p in leg.points()]
-                suffix=_smooth_route([prefix[-1], *reversed(route)],distance,preference,snap.lo)
+                suffix=_smooth_route([prefix[-1], *reversed(route)],distance,preference,snap.lo,first_sigma=sigma)
                 path=prefix[:-1]+suffix
             return (StationRoute(path,distance,snap.lo,occupied=snap.walls|snap.occupied,links=links,
                                  preference=preference,departure=leg,equipment=equipment,fine_grid=start_grid,

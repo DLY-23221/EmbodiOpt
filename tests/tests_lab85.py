@@ -433,6 +433,20 @@ class RecoveryAdviceTests(unittest.TestCase):
         return self.advice.guide(self.point,self.scene,np.zeros(3),t,epoch,self.diag,
                                  pose=np.zeros(3),pair=(self.jpeg,None,None,42),stamp=42)
 
+    def test_only_matching_observed_detours_are_given_to_qwen(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.assertFalse(self.guide())
+        request = json.loads((self.folder/"recovery_request.json").read_text())
+        model = Mock()
+        model.reply.return_value = '{"choice":"HOLD"}'
+        history = [[request["pose_m_rad"], "LEFT", "SCAN_BLOCKED"], [[3., 4., 1.], "RIGHT", "REACHED"]]
+        answer(self.folder, model, history=history)
+        text = model.reply.call_args.args[0][-1]["content"][-1]["text"]
+        self.assertEqual(json.loads(text)["prior_detours"], {"LEFT": {"SCAN_BLOCKED": 1}})
+        self.assertFalse(self.guide(3.))
+        np.testing.assert_allclose(self.point.target, [2., 0.])
+
     def test_only_local_model_can_rank_current_passable_legs(self):
         from as2_agent.inspection.recovery_advice85 import answer
         self.assertFalse(self.guide(0.))

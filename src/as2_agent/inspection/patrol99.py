@@ -336,7 +336,8 @@ def read_home(folder,data):
     return home
 
 
-def plan(folder,snap,zones,start=None,*,home=False,start_grid=None,entry_plan=None):
+def plan(folder,snap,zones,start=None,*,home=False,start_grid=None,entry_plan=None,shadow_profile=None,
+         shadow_avoid=()):
     from as2_agent.inspection.pose85 import arrival_radius
     names=stops(snap.data,zones)
     if home:
@@ -359,8 +360,11 @@ def plan(folder,snap,zones,start=None,*,home=False,start_grid=None,entry_plan=No
                 goal=[*current[:2],goal[2]]
             else:
                 rolling=name in POINT_GOALS and start_grid is not None
+                shadow={} if shadow_profile is None else {"shadow_profile":shadow_profile}
+                if len(shadow_avoid):
+                    shadow["avoid"]=shadow_avoid
                 path=sem.plan(folder,current,goal,expected_revision=snap.revision,
-                              rolling=rolling,start_grid=start_grid if rolling else None)
+                              rolling=rolling,start_grid=start_grid if rolling else None,**shadow)
             paths.append(dict(end=name,xy=path,metres=round(sum(math.dist(a,b) for a,b in zip(path,path[1:])),3)))
         current=goal
     result=dict(revision=snap.revision,stops=names,start=start,paths=paths,
@@ -396,7 +400,23 @@ def recorded(traces,revision):
     return batch
 
 
-def offline(agent,zones,*,room_check='both',home=False):
+def preview_route(folder, snap, grid, lo, zones, pose=None, *, home=False, start=None):
+    if start is not None:
+        if pose is not None:
+            raise ValueError("现场定位不能与离线起点混用")
+        if start == "HOME":
+            marker = read_home(folder, snap.data)
+            if not marker:
+                raise ValueError("巡检图未设置返回点")
+            pose = marker["pose"]
+        else:
+            pose = snap.data["stations"][stops(snap.data, [start])[0]]
+    room = meeting_visit(folder, (None, None, grid, lo, snap.data)) if 'MEETING' in zones else None
+    return plan(folder, snap, zones, pose, home=home, start_grid=(grid, lo),
+                entry_plan=room.entry_plan if room else None)
+
+
+def offline(agent,zones,*,room_check='both',home=False,start=None):
     from as2_agent.inspection import lab85
     import os
     folder=agent.lab_atlas
@@ -421,9 +441,7 @@ def offline(agent,zones,*,room_check='both',home=False):
             if pose is None:
                 raise ValueError('起点未定位，未发运动指令。记录 '+str(out))
             pose=np.asarray(pose).tolist()
-        room=meeting_visit(folder,(None,None,grid,lo,data)) if 'MEETING' in zones else None
-        result=plan(folder,snap,zones,pose,home=home,start_grid=(grid,lo),
-                    entry_plan=room.entry_plan if room else None)
+        result=preview_route(folder,snap,grid,lo,zones,pose,home=home,start=start)
         if 'CART' in zones:
             result['cart_photo_station']='CART-C'
         if 'MEETING' in zones:
@@ -434,7 +452,8 @@ def offline(agent,zones,*,room_check='both',home=False):
         length=sum(x['metres'] for x in result['paths'])
         answer=('只读预演　' if pose else '离线规划　')+' → '.join(names)+'。'
         if result['paths']:
-            answer+=('从本次定位点算起' if pose else '从首个观察点算起')+f'，候选路线共 {length:.2f} 米。'
+            origin = '本次定位点' if pose else start or '首个观察点'
+            answer+=f'从{origin}算起，候选路线共 {length:.2f} 米。'
         if 'CART' in zones:
             answer+='正式巡检需到 CART-C 停稳拍照，起点画面不计作到站。'
         if result['conditional']:

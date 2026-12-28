@@ -1689,6 +1689,7 @@ class Station(Search):
                         samples=self.survey.count)
         return dict(kind=self.kind,station=self.label,operation=self.operation,revision=self.revision,
                     advice85=self.advice.events if self.advice is not None else [],
+                    advice_skill=getattr(self.advice,"skill_digest",None),
                     obstacle_source="LIDAR" if self.operation=="visit" else None,
                     outcome=self.outcome or "INCOMPLETE",pose=self.observed_pose,
                     cart99=(dict(reason=self.cart_fix.reason,fixes=self.cart_fix.fixes,

@@ -29,6 +29,8 @@ jobs:
           bash follow.sh --help
           python -S examples/agent_tools.py
           python -S examples/inspection_report.py
+      - name: Local MCP protocol tests in an isolated environment
+        run: bash scripts/setup_mcp.sh
       - name: Install CPU dependencies
         run: |
           sudo apt-get update

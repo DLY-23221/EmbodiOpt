@@ -95,9 +95,8 @@ def requested(command):
 
 
 def dataset_id(data):
-    import hashlib
-    payload=json.dumps(data,ensure_ascii=False,sort_keys=True,allow_nan=False)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    from as2_agent.agent.memory import fingerprint
+    return fingerprint(data)
 
 
 def authorize(data,folder,station,*,auto_cart=False,auto_station=False):
@@ -285,10 +284,11 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
     if not sys.stdin.isatty():
         raise ValueError("设备任务需要本机交互终端。")
     scope=None
+    goal=None
     if live:
         if operation!="visit":raise ValueError("此操作只允许只读。")
         if station=="HOME" and atlas is not None:
-            checked_home(atlas,data,home_id)
+            goal=checked_home(atlas,data,home_id)["pose"]
             scope="return_home"
         else:
             scope=authorize(data,atlas or sem.LAB,station,auto_station=auto_station and atlas is not None)
@@ -326,7 +326,11 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
         if atlas is not None:
             env["AS2_PATROL_ATLAS"]=str(atlas.resolve())
         from as2_agent.inspection.recovery_advice85 import serving
-        with serving(Path(tmp),recovery_model if key else None):
+        from as2_agent.agent.memory import record_visit, station_history
+        history = station_history(atlas, station) if key else []
+        from as2_agent.agent.recovery_skill import station_document
+        document = station_document(data,station,goal) if key and recovery_model is not None else None
+        with serving(Path(tmp),recovery_model if key else None,history=history,document=document):
             code=subprocess.run(cmd,cwd=ROOT,env=env).returncode
         if code:
             from as2_agent.agent.runner import mission_error
@@ -337,6 +341,8 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
                 or result["revision"]!=data["revision"] or summary["preview"]!= (not live)):
             raise RuntimeError("任务记录与本次请求不一致。")
         result["run_id"]=token
+        if key:
+            record_visit(summary,data,goal)
         recording=summary.get("recording66") or {}
         if media is not None and recording.get("review_export85"):
             media.submit(_review_export,folder,recording)
@@ -474,6 +480,7 @@ def station_reason(info):
 
 
 def _run_round(journal,acquire,judge,*,go_home=None):
+    from as2_agent.agent.harness import progress
     status="COMPLETE"
     visited=False
     inside=False
@@ -486,6 +493,7 @@ def _run_round(journal,acquire,judge,*,go_home=None):
                 print(exit_reason,flush=True)
                 status="PARTIAL"
                 break
+            progress(zone)
             frames,meta=acquire(zone)
             visited=True
             # CartFix explicitly rejects an indoor start. Never use the old
@@ -519,6 +527,7 @@ def _run_round(journal,acquire,judge,*,go_home=None):
             else:
                 print(ZONE_NAMES[zone],inventory_text(zone,result),flush=True)
         if go_home and visited and status=="COMPLETE" and journal.completed==set(journal.zones):
+            progress("HOME")
             try:
                 result=dict(outcome="EXIT_UNVERIFIED",error=exit_reason) if inside else go_home()
             except KeyboardInterrupt:
@@ -846,6 +855,9 @@ def inspection(zones,model,video,*,move=False,manual=False,resume=None,preview=T
         item=cache.pop(zone) if zone in cache else decide(zone,frames,model,video.detect,data,room_check=room_check)
         return dict(item,model="Qwen3.5-4B / YOLO11s-seg")
     result=_run_round(journal,acquire,judge,go_home=go_home if home else None)
+    if move and atlas is not None:
+        from as2_agent.agent.memory import record_results
+        record_results(result)
     if "extinguishers" in result:
         ext=result["extinguishers"]
         total="待复核" if ext["count"] is None else f'{ext["count"]}/{ext["expected"]} 具'
@@ -904,7 +916,25 @@ def agent_return_home(agent):
         agent.inspection_active=False
 
 
-def agent_task(agent,command):
+def structured_task(agent, request):
+    """Dispatch an already structured order through the same site and return checks."""
+    from as2_agent.agent.harness import validate
+    request = validate(request)
+    if request["tool"] == "return_home":
+        return agent_task(agent, "返回固定点", proposal={"tool": "return_home"})
+    if request["tool"] != "inspect_lab":
+        raise ValueError("无效巡检任务")
+    names = dict(ZONE_NAMES)
+    names["MEETING"] += {"people": "人员", "light": "照明", "both": "人员和照明"}[request["room_check"]]
+    command = "检查" + "、".join(names[z] for z in request["zones"])
+    action = dict(tool="inspect_lab", zones=request["zones"])
+    if request["home"]:
+        command += "，然后返回固定点"
+        action["then"] = "return_home"
+    return agent_task(agent, command, proposal=action, offline_start=request.get("start"))
+
+
+def agent_task(agent,command,*,proposal=None,offline_start=None):
     from as2_agent.agent.runner import unique_fields
     from as2_agent.skills.follow_skill85 import validate_follow,run_follow
     text=inspection_text(command)
@@ -916,6 +946,10 @@ def agent_task(agent,command):
     record=dict(command=command,source="as2",source_label="笨笨 · 实验室任务",steps=[],status="stopped")
     try:
         zones=requested(command) if site else None
+        if proposal is not None and site:
+            if sorted(proposal["zones"]) != sorted(zones):
+                raise ValueError("任务与本次指定的巡检区域不一致。")
+            zones = proposal["zones"]
         if home:
             if follow or re.search("不|别|无需|勿|取消|停止|暂停|禁止|原地|只读|假如|假设|如果|怎么|如何|能否|是否|为什么|上次|回放|模拟|演示|指令|命令|[?？吗]",text):
                 raise ValueError("未确认本轮返程指令，未起步。")
@@ -931,7 +965,7 @@ def agent_task(agent,command):
                   "只做路线规划" if getattr(agent,"lab_atlas",None) and not agent.allow_motion else "现场巡检")
             offered=dict(tool="inspect_lab",zones=zones)
             if home:offered["then"]="return_home"
-            proposal=json.dumps(offered,ensure_ascii=False)
+            offered_json=json.dumps(offered,ensure_ascii=False)
             prompt=("你负责选择工具。任务模式为"+mode+"。"
                     '取消、否定、询问操作方法、条件指令或地点不符时输出 {"tool":"done"}。'
                     "巡检实验室指全部六处。路锥旁是灭火器A，红箱旁是B，白门旁是C。"
@@ -940,7 +974,7 @@ def agent_task(agent,command):
                     "用户无需提供答案或画面。若用户要检查、清点、查看下列地点中的设备、人员或照明，"
                     +json.dumps(allowed,ensure_ascii=False)+"，请调用巡检工具。"
                     +("then 表示完成检查后返回已保存的固定点。" if home else "")
-                    +"只输出以下 JSON "+proposal)
+                    +"只输出以下 JSON "+offered_json)
         elif home:
             prompt=('用户明确要求现在回到已标注的固定返回点时，只输出 {"tool":"return_home"}。'
                     '其他目的地、要求设置返回点、多个任务、否定、条件、询问或不确定时只输出 {"tool":"done"}。')
@@ -948,9 +982,12 @@ def agent_task(agent,command):
             prompt=('只输出JSON对象。单独跟随用 {"tool":"follow_described_person","target":"目标衣着及人物描述原文"}，'
                     '保留“穿”和“的人”。仅根据用户给出的衣着配饰指定目标，不自行判断谁可疑。')
             prompt+='取消、否定、假设、询问方法、条件或不确定的请求用 {"tool":"done"}。'
-        raw=agent.model.reply([dict(role="system",content=prompt),dict(role="user",content=text if site else command)],prefix='{"tool":"')
-        action=json.loads(raw,object_pairs_hook=unique_fields)
-        print("本机 Qwen 已选择工具",action,flush=True)
+        if proposal is None:
+            raw=agent.model.reply([dict(role="system",content=prompt),dict(role="user",content=text if site else command)],prefix='{"tool":"')
+            action=json.loads(raw,object_pairs_hook=unique_fields)
+            print("本机 Qwen 已选择工具",action,flush=True)
+        else:
+            action = proposal
         if follow and not site:
             return run_follow(agent,command,validate_follow(command,action))
         if not site and action!={"tool":"return_home"}:
@@ -959,7 +996,10 @@ def agent_task(agent,command):
             raise ValueError("模型选择与本次指定的巡检区域不一致，未启动。")
         if getattr(agent,"lab_atlas",None) and not agent.allow_motion:
             from as2_agent.inspection import patrol99
-            result,answer=patrol99.offline(agent,zones or [],room_check=room_task(command),**({"home":True} if home else {}))
+            opts = {"home": True} if home else {}
+            if offline_start and not agent.motion_preview:
+                opts["start"] = offline_start
+            result,answer=patrol99.offline(agent,zones or [],room_check=room_task(command),**opts)
             record["steps"].append(dict(action=action,result=result))
             record.update(status="done" if result["status"]=="COMPLETE" else "stopped",
                           answer=answer,source="as2" if agent.motion_preview else "archive",source_label=agent.video.label)

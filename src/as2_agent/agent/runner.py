@@ -70,6 +70,7 @@ class Agent:
         self.history = []
         self.reports = []
         self.turn = 0
+        self.harness = None
 
     def call(self, tool, target=""):
         if tool == "photo" and self.allow_photo:
@@ -116,9 +117,72 @@ class Agent:
 
     def ask(self, command):
         try:
+            if self.harness is not None:
+                return self.harness.turn(self.task_mode(), lambda: self._ask(command))
             return self._ask(command)
         finally:
             self.video.close()
+
+    def task_mode(self):
+        if self.allow_motion:
+            return "live"
+        if self.motion_preview:
+            return "preview"
+        if getattr(self, "lab_replay", False):
+            return "replay"
+        return "readonly" if self.video.capture else "offline"
+
+    def run_task(self, store, key):
+        """Only the local operator chooses the mode. Never feed a queued prompt to Qwen."""
+        from as2_agent.agent.harness import map_binding, validate
+
+        task = store.get(key)
+        request = validate(task["request"])
+        mode = self.task_mode()
+        tool = request["tool"]
+        if tool in ("inspect_lab", "return_home"):
+            if mode == "readonly" or not getattr(self, "lab_atlas", None):
+                raise ValueError("请指定巡检图进行离线规划，或在本机选择预演或运动模式和巡检图。")
+            if mode == "replay" and (tool == "return_home" or request.get("home")):
+                raise ValueError("历史复核不能返程。")
+            if mode == "offline" and tool == "return_home":
+                raise ValueError("单独返程需要选择 --motion-preview 或 --allow-motion。")
+            if task["binding"] and map_binding(self.lab_atlas, request) != task["binding"]:
+                raise ValueError("巡检地图或返回点与提交时不一致，请核对本机地图。")
+        elif tool == "take_photo":
+            if not self.allow_photo:
+                raise ValueError("未授权拍照。")
+        elif mode not in ("live", "preview"):
+            raise ValueError("找物和跟随需要本机选择预演或运动模式。")
+        if mode == "live" and not sys.stdin.isatty():
+            raise ValueError("实机任务需要本地交互终端。")
+        print("本机任务", key, mode, json.dumps(request, ensure_ascii=False), flush=True)
+        try:
+            return store.run(key, mode, self._execute_task)
+        finally:
+            self.video.close()
+
+    def _execute_task(self, request):
+        from as2_agent.inspection import lab85
+        from as2_agent.skills.follow_skill85 import run_follow
+        from as2_agent.skills.mission78 import validate_motion
+
+        self.turn += 1
+        tool = request["tool"]
+        if tool == "follow_person":
+            target = request["target"]
+            return self.save(run_follow(self, "跟随" + target, target))
+        if tool == "find_object":
+            target = request["target"]
+            command = ("走到" + target + "面前") if request["approach"] else "主动寻找" + target
+            action = dict(tool="active_approach" if request["approach"] else "active_find", target=target)
+            return self.run_mission(command, *validate_motion(command, action))
+        if tool == "take_photo":
+            result = self.call("photo")
+            return self.save(dict(command="拍照", source="as2", source_label="本机拍照",
+                                  steps=[dict(action=dict(tool="photo"), result=result)],
+                                  status="done", answer="已保存现场照片 " + str(self.out / result["image"])))
+        return self.save(lab85.structured_task(self, request))
 
     def review_intent(self, command, kind, label):
         # No proposed answer, conversation history, camera text or tool output in this pass.
@@ -432,6 +496,7 @@ class Agent:
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="AS2 本地 Agent，默认实机只读，不发送运动指令", allow_abbrev=False)
     p.add_argument("command", nargs="?", help="不填时进入多轮对话")
+    p.add_argument("--task-id", help="领取指定的本机 Harness 任务，运动授权仍由本终端决定")
     p.add_argument("--source", default="as2", help="as2 实机只读（默认）、latest 最近录像或本地文件路径")
     p.add_argument("--interface", default="enp129s0", help="AS2 有线网卡")
     p.add_argument("--domain", type=int, default=0, help="DDS 域")
@@ -445,6 +510,9 @@ def parse_args(argv=None):
     p.add_argument("--lab-atlas",type=Path,help="指定第八阶段巡检图，可覆盖本机默认巡检图。单独指定时只做离线规划")
     mode.add_argument("--lab-replay",action="store_true",help="按巡检图回放已存三帧记录，不连接设备")
     args = p.parse_args(argv)
+    if args.task_id is not None and (args.command is not None or args.source != "as2"
+                                     or not re.fullmatch("[a-f0-9]{32}", args.task_id)):
+        p.error("--task-id 仅接受一个本机任务编号，不能同时提供指令或录像。")
     if args.lab_replay and not args.lab_atlas:
         p.error("--lab-replay 需指定 --lab-atlas")
     if args.lab_atlas and (args.source!="as2" or args.allow_photo or args.allow_preview):
@@ -460,6 +528,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    from as2_agent.agent.harness import Harness
     local43.configure(False)
     os.environ.pop("DASHSCOPE_API_KEY", None)
     from as2_agent.agent.local_qwen import LocalModel
@@ -473,6 +542,7 @@ def main():
                   motion_preview=args.motion_preview, allow_photo=args.allow_photo)
     agent.lab_atlas=args.lab_atlas.resolve() if args.lab_atlas else None
     agent.lab_replay=args.lab_replay
+    agent.harness = Harness()
     if agent.lab_atlas:
         print("巡检与返程底图",agent.lab_atlas,flush=True)
     if offline_lab:
@@ -481,6 +551,11 @@ def main():
     print(title, "寻找、接近目标、巡检均可自动起步，S 或空格停止，Q 退出" if args.allow_motion else
           "不连接设备" if offline_lab else "按需采集，不转身、不移动" if agent.video.capture else source or "未找到录像",
           "\n报告目录", agent.out, flush=True)
+    if args.task_id:
+        result = agent.run_task(agent.harness, args.task_id)
+        state = agent.harness.get(args.task_id)["state"]
+        print(result["answer"], "\n任务状态", state, "\n本地报告", agent.out / "index.html", flush=True)
+        return int(state not in ("COMPLETE", "PLANNED", "PREVIEWED", "REPLAYED", "SESSION_ENDED"))
     while True:
         command = args.command if args.command is not None else input(f"{title} > ").strip()
         if command in ("退出", "quit", "exit"):

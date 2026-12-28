@@ -8,6 +8,7 @@
   <a href="#系统架构">系统架构</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="docs/agent.md">Agent</a>　·　
+  <a href="docs/harness.md">Harness / MCP</a>　·　
   <a href="docs/inspection.md">巡检</a>　·　
   <a href="docs/following.md">跟随</a>　·　
   <a href="docs/mapping99.md">建图</a>
@@ -97,6 +98,8 @@ bash follow.sh --agent '运行规划仿真'
 
 启动对话用 `bash follow.sh --agent`。已连接传感器时可以说“先观察画面，再找椅子”。本地文件分析、拍照授权与工具范围见 [Agent 操作指南](docs/agent.md)。
 
+用 `bash follow.sh --harness list` 查看近期任务。[MCP 客户端](docs/harness.md#先做离线验证)可提交任务，由本机领取执行。按需启用 Qwen4-Max 复盘，可[回放受阻场景](docs/harness.md#历史场景回放与二次反思)或[验证和发布绕行技能](docs/harness.md#自动更新绕行技能)。
+
 ### 4 · 单独验证巡检和跟随
 
 | 命令 | 用途 | 设备 |
@@ -132,8 +135,8 @@ bash follow.sh --agent '运行规划仿真'
 
 | 目录 | 入口和职责 |
 | --- | --- |
-| [agent](src/as2_agent/agent/) | [运行循环](src/as2_agent/agent/runner.py)、[提示词](src/as2_agent/agent/prompts.py)、[通用工具校验](src/as2_agent/agent/tools.py)、本地模型 |
-| [skills](src/as2_agent/skills/) | 主动找物、接近、巡查和按描述跟随 |
+| [agent](src/as2_agent/agent/) | [运行循环](src/as2_agent/agent/runner.py)、[工具校验](src/as2_agent/agent/tools.py)、[Harness](src/as2_agent/agent/harness.py)、[MCP 服务](src/as2_agent/agent/mcp_server.py) |
+| [skills](src/as2_agent/skills/) | 主动找物、接近、巡查、按描述跟随和[绕行规则](src/as2_agent/skills/station_recovery/SKILL.md) |
 | [inspection](src/as2_agent/inspection/) | 巡检调度、站点访问、会议室穿门、计数、日报 |
 | [following](src/as2_agent/following/) · [follow](follow/) | 跟随决策、目标选择、ReID 和丢失找回 |
 | [mapping](src/as2_agent/mapping/) · [localization](src/as2_agent/localization/) | 数据采集、GLIM、导航栅格、语义图和重定位 |
@@ -150,6 +153,8 @@ bash follow.sh --agent '运行规划仿真'
 | `reports/inspection/daily/YYYY-MM-DD.csv` | 每日追加检查时间、检查人、检查项目和检查情况 |
 | `reports/inspection/` | 单次巡检的 HTML 明细、取景和结构化证据 |
 | `reports/agent/` | Agent 对话与工具调用记录 |
+| `reports/harness/tasks.sqlite3` | 任务队列、历史访问和[已发布的技能版本](docs/harness.md#发布已评审的指定版本) |
+| `reports/harness/skills/` | [绕行技能更新](docs/harness.md#自动更新绕行技能)、候选文档与离线评分 |
 | `runs/` | 运动日志、路线回放及可选录像 |
 
 [文档索引](docs/README.md)　·　[离线示例](examples/README.md)　·　[执行链路](docs/architecture.md)　·　[参与开发](CONTRIBUTING.md)　·　[依赖与许可](NOTICE.md)
