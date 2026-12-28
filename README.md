@@ -123,15 +123,12 @@ bash follow.sh --agent '运行规划仿真'
 
 ## 系统架构
 
-![AS2 Agent 系统架构。原地观察直接返回结果，主动找物、人员跟随和站点导航共用局部规划、轨迹复核与运控。执行反馈用于后续决策。](docs/assets/architecture.svg)
+![AS2 Agent 架构图，包括大模型、记忆系统、规划系统、工具与技能、执行与反馈系统](docs/assets/architecture.svg)
 
-**目标从哪里来？** 跟随时，目标随人员移动。主动找物时，目标由搜索和视觉观测确定。巡检与返程使用语义地图里的固定站点，全局路线提供参考，局部规划器根据实时雷达调整走法。
+[查看执行流程](docs/architecture.md) · [放大架构图](docs/assets/architecture.svg)
 
-**遇到障碍时谁做决定？** 本地规划器先尝试绕行、侧移或后退。巡检与返程在普通路段反复受阻时，Qwen 可结合全局图、局部雷达图、第一视角和近期尝试记录，从已检查的候选中选路，也可以建议等待。执行前，控制器会用当前帧再次复核。穿门、倒车和到站转向由本地控制器处理。
-
-[放大架构图](docs/assets/architecture.svg)　·　[一次巡检的执行流程](docs/architecture.md)　·　[受阻恢复示例](docs/recovery.md)
-
-### 代码目录
+<details>
+<summary>代码目录</summary>
 
 | 目录 | 入口和职责 |
 | --- | --- |
@@ -143,6 +140,8 @@ bash follow.sh --agent '运行规划仿真'
 | [navigation](src/as2_agent/navigation/) · [perception](src/as2_agent/perception/) | 局部规划、窄通道、回波处理与脱困 |
 | [app](src/as2_agent/app/) · [core](core/) · [sdk](sdk/) | 实时循环、反馈与控制、点云处理、隔离设备进程 |
 | [tests](tests/) · [examples](examples/) · [docs](docs/) | 回归测试、可运行示例和操作手册 |
+
+</details>
 
 ## 任务记录
 
