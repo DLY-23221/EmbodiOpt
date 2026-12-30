@@ -25,6 +25,8 @@ def cue(r, s):
         return ("AUTO / SELF CHECK", detail + "机身回波复核中，地图暂停更新，等待有效新观测。")
     if s.get("waiting35") and s.get("auto_task"):
         if why == "CHECKING_STOP":
+            if s.get("settling_for64") == "FRAME_STALE":
+                return ("FRAME LATE / STOP CHECK", "新计划未及时送达，正在确认停稳。请查看排队和规划耗时。")
             return ("AUTO / STOP CHECK", "正在确认停稳。任务已保留，S 取消")
         if why == "WAIT_FRESH" and plan == "SCAN57":
             return ("AUTO / RECHECK", "正在复核新数据和搜索路径，通过后自动继续。S 取消")

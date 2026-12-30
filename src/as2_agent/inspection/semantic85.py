@@ -606,6 +606,7 @@ class StationRoute(list):
             # Build topology once in the planning worker, never on a sensor callback.
             from as2_agent.inspection.rolling85 import GoalGrid
             self.grid=GoalGrid(distance,lo,links,equipment)
+            self.grid.prime(self.xy[-1,:2])
 
     def rolling_path(self,pose,goal,scene,rejected,side,avoided=()):
         from as2_agent.inspection.rolling85 import GoalGrid

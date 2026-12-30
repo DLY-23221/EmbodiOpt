@@ -4,6 +4,7 @@ from collections import deque
 from copy import copy
 from datetime import datetime,timezone,timedelta
 import math
+import time
 import cv2
 import numpy as np
 from follow17 import zero
@@ -1765,7 +1766,10 @@ class Station(Search):
                     self.invalidate()
                     return self.hold(diag,"STATION_REPLAN")
                 via=(room.run_in(door,pose) if room and not room.index and room.entry_plan is not None else None)
-                if not point.guide(self.route,np.asarray(pose),odom,scene=scene,now=now,via=via):
+                guide_started = time.perf_counter()
+                guided = point.guide(self.route,np.asarray(pose),odom,scene=scene,now=now,via=via)
+                diag["guide_ms85"] = round(1000 * (time.perf_counter()-guide_started), 3)
+                if not guided:
                     self.outcome="NO_ROUTE"
                     return None
                 if (point.registration.misses>=5 and point.portal is None and len(point.room)>=3

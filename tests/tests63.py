@@ -2997,6 +2997,8 @@ class StopRecovery63(unittest.TestCase):
         self.assertEqual(cue(r, dict(why="STOP_ACK_WAIT"))[0], "STOP / RETRY")
         waiting = dict(why="CHECKING_STOP", waiting35=True, auto_task=1)
         self.assertEqual(cue(r, waiting)[0], "AUTO / STOP CHECK")
+        self.assertEqual(cue(r, dict(waiting,settling_for64="FRAME_STALE"))[0],
+                         "FRAME LATE / STOP CHECK")
         self.assertEqual(cue(r, dict(waiting, why="WAIT_FRESH"))[0], "AUTO / RECHECK")
 
 

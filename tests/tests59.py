@@ -173,7 +173,8 @@ class Pipeline(unittest.TestCase):
     def test_timing(self):
         lat = fast59.Latency()
         for tc, ms in ((1.0, 103.0), (1.1, 145.0), (1.2, 130.0)):
-            lat.add(dict(timing21=dict(to_send_ms59=ms)), tc)
+            lat.add(dict(timing21=dict(to_send_ms59=ms, guide_ms85=ms-100.)), tc)
+        self.assertEqual(lat.report()["guide_ms85"][0], 30.)
         self.assertEqual(lat.report()["over_budget"], 1)
         self.assertEqual(lat.report()["intervals"], 2)
         self.assertEqual(lat.report()["to_send_ms59"][0], 130.0)

@@ -217,6 +217,7 @@ class Latency:
             "flow_wait_ms66",
             "grid_ms59",
             "plan_ms47",
+            "guide_ms85",
             "strips_ms59",
             "input_ms59",
             "hints_panel_ms59",

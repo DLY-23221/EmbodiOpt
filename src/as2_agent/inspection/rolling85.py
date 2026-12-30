@@ -1,7 +1,7 @@
 """Grid guidance from the measured pose to the fixed visit destination.
 
-Only connectivity is cached. Neither a previous polyline nor progress along
-it enters the objective. The SE(2) planner still checks each actual motion.
+Cache connectivity and a static cost lower bound, never a previous polyline.
+The SE(2) planner still checks each actual motion.
 """
 import math
 
@@ -15,6 +15,9 @@ from as2_agent.navigation.footprint50 import separation
 from as2_agent.navigation.tune63 import NARROW_WIDTH
 from path6 import MID, CELL as SCAN_CELL
 from as2_agent.inspection.semantic85 import CELL, CLEARANCE, PREFERRED, clearance_cost
+from as2_agent.inspection.route_search import load
+
+grid_search = load()
 
 
 def obstacle_layers(scene, pose):
@@ -73,16 +76,57 @@ class GoalGrid:
         self.corners = self.ids[p[:,0], q[:,1]], self.ids[q[:,0], p[:,1]]
         self.crossings = [(k, self.bridges[self.src[k], self.dst[k]])
                           for k in np.flatnonzero(self.length >= 1.5*CELL)]
+        self.lower = self.lower_goal = None
+        self.corner_ids = None
+        # Swept doorway edges have their own dynamic cost and collision proof.
+        # Leave those graphs with the full solver, including non-grid links.
+        if grid_search is not None and not self.bridges and self.dst.dtype == np.int32:
+            self.corner_ids = np.column_stack((self.dst, self.dst))
+            self.corner_ids[self.diag] = np.column_stack(self.corners)
+        self.world = (self.cells + self.lo) * CELL
+        radius = float(np.max(self.distance))
+        self.halo = math.ceil(radius / CELL) + 1 if math.isfinite(radius) else max(self.ids.shape)
+
+    def prime(self, goal):
+        """One reverse search for the static atlas destination, in the route worker."""
+        if self.corner_ids is None or grid_search is None:
+            return
+        cell = self.indices(goal)
+        if np.any(cell < 0) or np.any(cell >= self.ids.shape):
+            return
+        end = self.ids[tuple(cell)]
+        if end < 0 or end == self.lower_goal:
+            return
+        pref = self.distance if self.equipment is None else np.minimum(self.distance,self.equipment)
+        weight = 1. + clearance_cost(pref[tuple(self.cells.T)])
+        self.graph.data[:] = .5 * self.length * (weight[self.src] + weight[self.dst])
+        # Live occupancy, failed approaches and side preference can only
+        # increase the cost. A lower bound cannot authorize a motion.
+        self.lower = dijkstra(self.graph, indices=end)
+        self.lower_goal = end
 
     def indices(self, xy):
         return np.floor(np.asarray(xy) / CELL + .5).astype(int) - self.lo
 
-    def field(self, xy):
+    def with_returns(self, base, xy):
+        """Exact min(base, distance to hits). Farther cells cannot get cheaper.
+
+        Both clearance and preference are bounded by the static clearance.
+        Include that entire radius around every hit, even off the main route.
+        """
         hits = self.indices(xy)
         valid = hits[((hits >= 0) & (hits < self.ids.shape)).all(axis=1)]
-        mask = np.ones(self.ids.shape, np.uint8)
-        mask[tuple(valid.T)] = 0
-        return cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * CELL
+        if not len(valid):
+            return base
+        lo = np.maximum(0, valid.min(axis=0) - self.halo)
+        hi = np.minimum(self.ids.shape, valid.max(axis=0) + self.halo + 1)
+        mask = np.ones(tuple(hi-lo), np.uint8)
+        mask[tuple((valid-lo).T)] = 0
+        field = cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * CELL
+        room = base.astype(np.result_type(base, field),copy=True)
+        area = room[lo[0]:hi[0],lo[1]:hi[1]]
+        np.minimum(area, field, out=area)
+        return room
 
     def clear_link(self, line, layers):
         """Only for an existing, swept atlas bridge. Check both end caps too."""
@@ -118,13 +162,12 @@ class GoalGrid:
             # query never writes a cell to the live or persistent map.
             layers.append((np.asarray(avoided),None))
         hits = np.vstack([points for points,_ in layers])
-        live = self.field(hits) if len(hits) else None
-        room = self.distance if live is None else np.minimum(self.distance, live)
+        room = self.with_returns(self.distance,hits) if len(hits) else self.distance
         # A recently rejected sweep influences ranking only. Never manufacture
         # a hard obstacle from an old command or a guessed point on the route.
         preference = room if self.equipment is None else np.minimum(room,self.equipment)
         if len(rejected):
-            preference = np.minimum(preference, self.field(rejected))
+            preference = self.with_returns(preference,rejected)
         ray = np.linspace(pose[:2], goal, 1 + math.ceil(2*math.dist(pose[:2],goal)/CELL))
         x, y = self.indices(ray).T
         def ray_min(grid):
@@ -139,13 +182,38 @@ class GoalGrid:
             # every scan. Charge a small steering change on the near run only.
             axis = goal - pose[:2]
             axis /= np.linalg.norm(axis)
-            dx, dy = ((self.cells + self.lo) * CELL - pose[:2]).T
+            dx, dy = (self.world - pose[:2]).T
             opposite = side * (axis[0]*dy - axis[1]*dx) < -CELL
             weight[opposite & (dx*dx + dy*dy <= 2.7**2)] += .05
         blocked = room[tuple(self.cells.T)] < CLEARANCE
         if blocked[start] or blocked[end]:
             return None
         weight[blocked] = np.inf
+        path = None
+        if grid_search is not None and self.corner_ids is not None:
+            self.prime(goal)
+            path = grid_search(self.graph, start, end, self.corner_ids, self.length,
+                               self.lower, weight)
+        if path is None:
+            best, parent = self.full_search(start,end,weight,blocked,cost,layers)
+        elif not len(path):
+            return None
+        else:
+            lengths = np.linalg.norm(np.diff(self.cells[path], axis=0), axis=1) * CELL
+            weights = weight[path]
+            best = np.cumsum((.5 * lengths * (weights[1:] + weights[:-1]))[::-1])[-1]
+        if not np.isfinite(best):
+            return None
+        # Compare the entire chord with the detour, including the tight dock.
+        if (ray_min(room) >= CLEARANCE
+                and math.dist(pose[:2], goal) * cost[x,y].mean() <= best):
+            return np.asarray([pose[:2], goal]), room, None
+        xy = self.world[path] if path is not None else self.expand(start,end,parent)
+        xy[0], xy[-1] = pose[:2], goal
+        return xy, room, cost
+
+    def full_search(self,start,end,weight,blocked,cost,layers):
+        """Reference solver, also used for indivisible swept links."""
         edges = self.graph.data
         edges[:] = .5 * self.length * (weight[self.src] + weight[self.dst])
         if blocked.any():
@@ -153,16 +221,12 @@ class GoalGrid:
             edges[self.diag[blocked[left] | blocked[right]]] = np.inf
         for k, line in self.crossings:
             idx = tuple(line.T)
-            edges[k] = (np.inf if live is not None and not self.clear_link(line,layers)
+            edges[k] = (np.inf if not self.clear_link(line,layers)
                         else self.length[k] * cost[idx].mean())
         values, parent = dijkstra(self.graph, indices=end, return_predecessors=True)
-        if not np.isfinite(values[start]):
-            return None
-        # The dock itself can be tight. Compare the complete straight line
-        # with the detour, not just the first few metres of either route.
-        if (ray_min(room) >= CLEARANCE
-                and math.dist(pose[:2], goal) * cost[x,y].mean() <= values[start]):
-            return np.asarray([pose[:2], goal]), room, None
+        return values[start], parent
+
+    def expand(self,start,end,parent):
         cells = [self.cells[start]]
         u = start
         while u != end:
@@ -173,9 +237,7 @@ class GoalGrid:
             else:
                 cells.extend(bridge[1:])
             u = v
-        xy = (np.asarray(cells) + self.lo) * CELL
-        xy[0], xy[-1] = pose[:2], goal
-        return xy, room, cost
+        return (np.asarray(cells) + self.lo) * CELL
 
 
 def shortcut(xy, room, cost, lo, limit):

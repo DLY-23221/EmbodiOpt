@@ -1133,6 +1133,7 @@ class Tap:
         r["timing21"] = dict(
             jpeg_prefetch34=hit,
             plan_ms47=cost47,
+            guide_ms85=(r.get("seek57") or {}).get("guide_ms85"),
             gc_ms59=self.timing59.delta(),
             gc_full59=self.timing59.full,
             strips_ms59=round((thints - tstrips) * 1000, 3),
@@ -2127,7 +2128,9 @@ def session(a, cfg, vision, target):
                 summary["latency59"]["over_by_source66"],
             )
             if tap and getattr(tap.mission,"operation",None)=="visit":
-                print("站点避障 LIDAR，仅使用雷达。排队 p50、p95 毫秒",summary["latency59"]["queue_ms47"])
+                latency=summary["latency59"]
+                print("站点避障 LIDAR。耗时 p50、p95 毫秒  排队", latency["queue_ms47"],
+                      "规划总计",latency["plan_ms47"],"其中站点引导",latency["guide_ms85"])
         sport = summary["sport"] = host43.loadmeta(out / "sport_summary.json")
         if tap and a.live:
             stale = tap.latency59.stale_events(out/"drive_events.jsonl")
