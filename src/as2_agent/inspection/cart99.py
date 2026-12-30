@@ -214,9 +214,8 @@ class CartFix:
         if any(not map86.close(q,pose) for q in known):
             diag["reason"]="POSE_CONFLICT"
             return None
-        if semantic85.in_room(self.reference[4],pose):
-            diag["reason"]="INSIDE_ROOM"
-            return None
+        # Map membership is independent of the permission to cross the door.
+        diag["inside_room"]=semantic85.in_room(self.reference[4],pose)
         detail.update(source="GLIM_START",fine_anchor99=dict(ok=True,axis_deg=None,
                       source="GLIM_START",checks=diag["common"]))
         return pose
@@ -495,7 +494,8 @@ class CartFix:
             pose=tracking96.stable_fit(self.index,points,seed,self.last_check,context=self.context)
         if pose is None:
             return None
-        if self.start_issue(pose) or semantic85.in_room(self.reference[4],pose):
+        if (self.start_issue(pose) or semantic85.in_room(self.reference[4],pose)
+                !=semantic85.in_room(self.reference[4],seed)):
             self.last_check["blocked"]=True
             return None
         if self.reference[2] is not None:

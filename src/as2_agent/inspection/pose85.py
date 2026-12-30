@@ -29,6 +29,7 @@ CART_RADIUS_M = .30
 CART_FACE_RADIUS_M = CART_RADIUS_M + .10
 HOME_RADIUS_M = .30
 HOME_FACE_RADIUS_M = HOME_RADIUS_M + .10
+HOME_ADJUST_RADIUS_M = HOME_FACE_RADIUS_M + .10  # Local correction only, never an arrival radius.
 HOME_HEADING_RAD = math.radians(10)
 ARRIVAL_RAD = .06
 EQUIPMENT_STATIONS = frozenset(zone+"-C" for zone in EXPECTED)

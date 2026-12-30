@@ -281,7 +281,57 @@ bash follow.sh --harness skill MEETING --lab-atlas "$atlas" --rollback
 | `requests` | 请求本机模型排序的次数 |
 | `selected`、`held`、`rejected_by_scan` | 对应模型选中并通过雷达复核、选择等待、雷达否决的次数 |
 | `feedback` | 选中方向的实际反馈。条目中的 `REACHED` 仅表示抵达临时绕行点 |
+| `audit.visits` | 有分阶段统计的同版访问数。旧日志缺少该字段时，无法还原每一帧未请求的原因 |
+| `audit.blocked_frames` | 每个受阻帧记录一个阶段或原因，例如门区保护、地面定位、等待停稳或等待回包 |
+| `audit.events` | 全程累计缺配对图像、无可用方向、发起请求、收到模型回复、等待、采纳及复核否决等事件 |
+
+本机绕行请求把本站生效的 Skill 放入系统消息。用户消息包含三张同步图、候选方案、当前受阻原因计数、试过的方向，以及本站最近至多四次已完成的恢复反馈。符合位置与朝向要求的历史绕行另列在 `prior_detours`。跨站保留本轮已出结果、待识别项、剩余目标和返程要求，本站候选与局部恢复反馈单独管理。
+
+没有可用绕行方向时，持续受阻可触发[任务级复核](agent.md#定点巡检中的任务决策)。`mission78.task_decisions85` 记录请求与校验状态。SQLite 分开统计控制器恢复帧、已接受的任务级选择、定位恢复次数和具有位姿与执行结果的绕行反馈。任务级选择不计入绕行 Skill 的成功次数。
+
+可查 `trace.jsonl` 中的 `seek57.advice_gate85` 和 `advice_input85`。只有实际收到匹配请求的推理回包才计入 `MODEL_RETURNED`。其中非空的本站反馈和邻近历史分别计入 `WITH_FEEDBACK` 和 `WITH_PRIOR`。这些计数可以重叠。超过有效时间才返回的结果可能未被导航器收到。逐条事件仅保留最近 16 条，`summary.json` 中的 `mission78.advice_usage85` 保留全站计数。云端技能优化仅附加训练访问的白名单计数，字段名为 `recovery_audit`。
 
 下一次运行 `skill` 可先在本地查看训练访问的 `detours`。只有显式加 `--cloud` 才会发送筛选后的训练摘要，独立留出的访问不会发送。
 
 候选文档、原版、两轮输入和评分留在数据库旁的 `skills/<区域>/<版本>/step_*/`。正式版本以 SQLite 中已发布的文档快照为准，按站点、语义地图、内置技能和返程点（仅 HOME）隔离。仅当巡检控制器已停稳、反复受阻且有已检查选项时，才会调用本地模型比较方向。没有选项时导航器不会向模型申请绕行。选项仍需通过最新雷达复核。技能无法设置速度、占用规则、机身包络或获取运动权限。
+
+## 会议室座位复核技能
+
+`skill MEETING --vision` 管理 [meeting_inspection](../src/as2_agent/skills/meeting_inspection/SKILL.md)。省略 `--vision` 仍管理原来的绕行技能。两个版本记录、训练历史和回滚位置互相独立。可先查看本机版本。
+
+```bash
+atlas=../as2-person-follow/reports/mapping99/patrol_low10_meeting_right38
+bash follow.sh --harness skill MEETING --vision --lab-atlas "$atlas" --status
+```
+
+### 准备样本
+
+在本机的 `reports/harness/seats/` 下准备 `cases.json` 和人工核实的裁剪图。每组取同一次停稳、同一座位的一至三帧，保留衣物、椅背和桌下环境。图片使用相对路径，支持 PNG 和 JPEG。以下只展示一条，完整评测至少需要六组。
+
+```json
+[
+  {"visit":"round01","split":"train","images":["round01/R1.png","round01/R2.png"],"expected":"EMPTY_SEAT"}
+]
+```
+
+同一次巡检的全部样本使用同一 `visit`。训练组 `train` 和留出组 `validation` 各自需要真人 `PERSON`、空椅或搭放衣物 `EMPTY_SEAT`、证据不足 `UNSURE` 三类。程序拒绝跨组复用同一访问或重复图片。请勿用模型自己的预测充当人工标签。建议留出不同日期和不同光照下的实拍访问。
+
+### 比较和发布
+
+```bash
+skill=(bash follow.sh --harness skill MEETING --vision --lab-atlas "$atlas")
+cases=reports/harness/seats/cases.json
+"${skill[@]}" --cases "$cases"
+"${skill[@]}" --cases "$cases" --cloud --reflect
+```
+
+第一条评测命令校验清单并预览优化输入。第二条需要本地 Qwen 环境、CUDA 和百炼密钥，会产生云端调用费用。照片和留出样本全程保留在本机。云端接收当前规则、训练组帧数和人工标签、本机预测、编辑约束与训练反馈。训练退化或返回格式错误时，`--reflect` 最多增加一次请求。每一组只评价座位裁剪图分类，无法据此计算整次巡检成功率。
+
+训练和留出组均须有改善且已有正确题都保持正确。把真人或看不清的样本判为空椅会阻止发布。出现 `FOR_REVIEW` 时，候选尚未生效。人工查看报告后，可使用同一份清单和报告中的实际 step 编号进行本地复验并发布。复验检查图片、分组、标签、当前技能及地图版本。回滚不需照片或云端。
+
+```bash
+"${skill[@]}" --cases "$cases" --promote-from step_实际编号
+"${skill[@]}" --rollback
+```
+
+也可以在明确请求云端优化时同时指定 `--promote`，两组评测通过后立即发布。新版本只修改本机模型的座位复核提示，不能改动雷达、运动控制、照明或开门判断。

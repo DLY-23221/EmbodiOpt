@@ -95,7 +95,11 @@ case "${1:-}" in
         "$py" tests/tests_clearance85.py
         "$py" tests/tests_meeting85.py
         export PYTHONPATH="$PWD/src:$PWD/core:$PWD"
+        "$py" tests/test_meeting_vision.py
         "$py" tests/test_motion_replay.py
+        "$py" tests/test_continuous85.py
+        "$py" tests/test_task_loop.py
+        "$py" tests/test_direct_input.py
         "$py" tests/test_mapping99.py
         "$py" tests/test_fullmap99.py
         "$py" tests/test_navigation99.py

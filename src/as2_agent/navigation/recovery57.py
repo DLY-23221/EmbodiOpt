@@ -950,22 +950,24 @@ def overlap_review(s, person):
     return out
 
 
-def braking_exit(scene, twist, limits, *, receding=False):
+def braking_exit(scene, twist, limits, *, receding=False, audit=None):
     """Recheck measured braking against original cells before map rounding."""
     if not scene.rear or not getattr(scene, "exit57", False):
+        if audit is not None:
+            audit.update(source="REAR_UNVERIFIED")
         return False
-    return measured_clear(scene, twist, limits, receding=receding)
+    return measured_clear(scene, twist, limits, receding=receding, audit=audit)
 
 
-def measured_clear(scene, twist, limits, *, receding=False, travel=0.0, scan=False):
+def measured_clear(scene, twist, limits, *, receding=False, travel=0.0, scan=False, audit=None):
     from dataclasses import replace
     from sweep16 import trajectory
 
     poses, pad, _ = trajectory(twist, replace(limits, max_step=0.002), travel)
-    return source_clear(scene, poses, pad, limits, receding=receding, scan=scan)
+    return source_clear(scene, poses, pad, limits, receding=receding, scan=scan, audit=audit)
 
 
-def source_clear(scene, poses, pad, limits, *, receding=False, scan=False):
+def source_clear(scene, poses, pad, limits, *, receding=False, scan=False, audit=None):
     from as2_agent.navigation.pivot61 import free
 
     mapped = poses.copy()
@@ -976,9 +978,11 @@ def source_clear(scene, poses, pad, limits, *, receding=False, scan=False):
     if getattr(scene, "atlas85", None) is not None:
         rolling, _, angle = scene.atlas85
         atlas = np.column_stack((mapped[:,:2] @ rot(angle).T, mapped[:,2]+angle))
-        if any(not free(hits,atlas,pad,half_width=limits.sweep_half_width,cell_size=size)
-               for hits,size in fixed_layers(scene)):
-            return False
+        for hits,size in fixed_layers(scene):
+            if not free(hits,atlas,pad,half_width=limits.sweep_half_width,cell_size=size):
+                if audit is not None:
+                    audit.update(source="ATLAS",cell_m=float(size))
+                return False
     points = rolling[(abs(rolling) <= reach).all(axis=1)]
     sources = getattr(scene, "scan_sources63" if scan else "sources62", {})
     retreat = receding and getattr(scene, "verified_tail58", False)
@@ -998,11 +1002,15 @@ def source_clear(scene, poses, pad, limits, *, receding=False, scan=False):
         else:
             coarse.append(point)
     if coarse and not free(np.asarray(coarse), mapped, pad):
+        if audit is not None:
+            audit.update(source="LOCAL_GRID",cell_m=float(D))
         return False
     if not original:
         return True
     boxes = np.asarray(original)
     if not np.isfinite(boxes).all():
+        if audit is not None:
+            audit.update(source="INVALID_SOURCE")
         return False
     origin = scene.pose62
     local = (boxes[:, :2] - origin[:2]) @ rot(origin[2])
@@ -1018,7 +1026,10 @@ def source_clear(scene, poses, pad, limits, *, receding=False, scan=False):
         flank = (forward > 0.15) & (local[:, 0] > 0.15)
         side = np.where(flank, limits.half_width + limits.side_clearance / 2, side)
         front = np.where(flank, limits.half_length, front)
-    return not (separation(forward,lateral,relative,front,side) <= .0034+pad).any()
+    blocked=(separation(forward,lateral,relative,front,side) <= .0034+pad).any()
+    if blocked and audit is not None:
+        audit.update(source="SOURCE_BOX")
+    return not blocked
 
 
 

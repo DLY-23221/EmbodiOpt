@@ -97,6 +97,7 @@ class Observations:
         self.tentative = np.empty((0, 2))
         self.bulk = self.other = self.tentative
         self.source62 = np.empty(0, bool)
+        self.edge85 = np.empty(0, bool)
         self.structural = np.empty(0, bool)
         self.negative = np.empty(0, bool)
         if pose_only:
@@ -201,6 +202,13 @@ class Observations:
                 and not group.get("protect")
                 for group in groups
             ],
+            np.asarray([len(part) for part in items], int),
+        ).astype(bool)[hard]
+        # Positive edges have original measurement squares too. Do not give
+        # them the wall provenance used for ray clearing or scan recovery.
+        self.edge85 = np.repeat(
+            [g.get("kind42") == "EDGE" and g["sign"] > 0
+             and g["decision"] == "CONFIRMED" and not g.get("protect") for g in groups],
             np.asarray([len(part) for part in items], int),
         ).astype(bool)[hard]
         self.bulk = x[keep & bulk, :2]
@@ -327,6 +335,7 @@ class Map:
         consecutive62=True,
         review62=None,
         source62=None,
+        edge85=None,
         structural=None,
         negative=None,
         floor_context=None,
@@ -492,6 +501,7 @@ class Map:
                 consecutive62,
                 review62,
                 source62,
+                edge85,
             )
         if getattr(ray_world,"scan64",None) and self.ray64 is None:
             from as2_agent.perception.ray64 import RayMemory

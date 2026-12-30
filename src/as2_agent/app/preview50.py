@@ -373,6 +373,8 @@ class Tap:
             else None
         )
         self.mission = None
+        self.handoff85 = None
+        self.cancel_source85 = None
         self.person_confirm = None
         if getattr(a, "confirm_person", False):
             from as2_agent.skills.follow_skill85 import PersonConfirmation
@@ -380,6 +382,9 @@ class Tap:
         if getattr(a, "mission", None) == "station":
             from as2_agent.inspection.lab85 import make_station
             self.search = self.mission = make_station(cfg,a)
+            if getattr(a,"itinerary85",None):
+                from as2_agent.inspection.continuous85 import Handoff
+                self.handoff85 = Handoff(a,cfg)
             if self.mission.operation == "visit" and vision is not None:
                 raise ValueError("站点导航只使用雷达避障")
         elif getattr(a, "mission", None):
@@ -461,11 +466,14 @@ class Tap:
         self.note_until = 0.0
         self.last_action23 = None
         self.prev_blocked = False
-        self.window = Window(a.mode, self.action, a.width) if a.show else None
+        self.window = Window(a.mode, self.window_action85, a.width) if a.show else None
         self.navlog = (out / "nav50.jsonl").open("x", buffering=1)
         self.navcounts = Counter()
 
-    def action(self, op, seen=None):
+    def window_action85(self, op, seen=None):
+        self.action(op,seen,source=getattr(getattr(self,"window",None),"input_source85","WINDOW"))
+
+    def action(self, op, seen=None, *, source="TERMINAL"):
         if self.done:
             return
         if getattr(self, "person_confirm", None):
@@ -479,6 +487,7 @@ class Tap:
             return
         if getattr(self, "mission", None):
             self.panel.cancel()
+            self.cancel_source85 = source + "/" + (op if op in ("start","stop","quit","r","low") else "command")
             if getattr(self.mission,"operation",None)=="survey":
                 if not self.mission.outcome:
                     self.mission.outcome="CAPTURE_ENDED" if op=="quit" else "CANCELLED"
@@ -580,13 +589,15 @@ class Tap:
             if self.window.stale and not was:
                 self.metrics["display_expired62"] += 1
                 import ui6
-
+                handoff=getattr(self,"handoff85",None)
+                paused=handoff and handoff.hold is not None
                 cv2.imshow(
                     ui6.TITLE,
                     ui6.message(
                         self.window.mode,
-                        "DISPLAY STALE  >300 ms",
-                        "No fresh display. Check the drive status in the terminal.",
+                        "STATION HANDOFF" if paused else "DISPLAY STALE  >300 ms",
+                        ("Stopped. Preparing " + handoff.stations[handoff.index+1] + " / display paused."
+                         if paused else "No fresh display. Check the drive status in the terminal."),
                         "S cancel    /    Q quit",
                     ),
                 )
@@ -595,7 +606,7 @@ class Tap:
         if sys.stdin.isatty() and select.select([sys.stdin], [], [], 0)[0]:
             raw = sys.stdin.readline()
             if not raw:
-                self.action("quit")
+                self.action("quit",source="TERMINAL_EOF")
                 return
             line = raw.strip()
             word = line.lower()
@@ -621,6 +632,8 @@ class Tap:
         try:
             try:
                 if getattr(self.mission,"kind",None) == "station":
+                    if getattr(self,"handoff85",None):
+                        self.handoff85.close()
                     self.mission.close()
             finally:
                 self.close_sensors()
@@ -717,6 +730,8 @@ class Tap:
         self.input()
         if self.done:
             return
+        if getattr(self,"handoff85",None) and self.handoff85.poll(self,start):
+            return
         if not self.last and getattr(self.mission,"operation",None) in ("survey","track"):
             self.survey_startup(start)
         queue47 = 0.0
@@ -739,6 +754,11 @@ class Tap:
             if len(item) > 5:
                 ticket = item[5]
             seq, rx, tc, stamp, jpg, raw = pair
+            handoff=getattr(self,"handoff85",None)
+            if handoff and handoff.index and tc<handoff.start:
+                # The latest-pair reader remains live throughout the handoff.
+                # Require a new exposure before beginning the next fix.
+                return
             picked = time.monotonic()
             queue47 = 1000 * (picked - decoded)
             hit = True
@@ -1012,7 +1032,7 @@ class Tap:
             s57 = self.panel.screen
             if (s57.get("auto_task") == r["task"]
                     and 0 <= time.monotonic() - s57["t"] <= .18 and s57["seq"] < seq):
-                for name in ("inactive_leg63", "reverse_replan63", "reverse_hold63"):
+                for name in ("inactive_leg63", "reverse_replan63", "reverse_hold63", "reverse_limit63"):
                     if s57.get(name):
                         r[name] = s57[name]
             if (
@@ -1192,14 +1212,17 @@ class Tap:
                 self.panel.cancel()
                 self.done = True
         sent = p if self.a.live else zero(dict(p), "PREVIEW_ONLY")
+        if getattr(self,"handoff85",None) and self.mission.outcome:
+            zero(sent,self.mission.outcome)
         tpush = time.monotonic()
         r["timing21"]["to_send_ms59"] = round((tpush - tc) * 1000, 3)
         s = self.panel.push(sent, tc)
         if self.mission and (self.mission.outcome or s.get("fault35")):
             if s.get("fault35"):
                 self.mission.outcome = "DRIVE_FAULT"
-            self.panel.cancel()
-            self.done = True
+            if not (getattr(self,"handoff85",None) and self.handoff85.arrived(self.mission)):
+                self.panel.cancel()
+                self.done = True
         r["timing21"]["ack34_ms"] = round(1000 * (time.monotonic() - tpush), 3)
         self.latency59.add(r, tc)
         if self.media is not None:
@@ -2340,12 +2363,21 @@ def session(a, cfg, vision, target):
             if error or not summary.get("capture",{}).get("finished"):
                 tap.mission.outcome = "SESSION_ERROR"
             result = summary["mission78"] = tap.mission.result()
+            if getattr(tap,"cancel_source85",None):
+                result["cancel_source85"]=tap.cancel_source85
+            if getattr(tap,"handoff85",None):
+                batch=tap.handoff85
+                summary["itinerary85"]=batch.stations
+                summary["seq_range85"]=[batch.last_seq+1,tap.panel.seq]
+                summary["session_plans85"]=summary["plans"]
+                summary["plans"]=dict(Counter(summary["plans"])-batch.plans)
             if tap.mission.jpeg:
                 (folder / "mission.jpg").write_bytes(tap.mission.jpeg)
             if tap.mission.final_jpeg:
                 (folder / "centered.jpg").write_bytes(tap.mission.final_jpeg)
             try:
-                tap.mission.save_samples(folder)
+                if not getattr(tap,"handoff85",None) or not tap.handoff85.published:
+                    tap.mission.save_samples(folder)
             except OSError as exc:
                 result["sample_error"] = str(exc)
             print("主动任务结果", result, flush=True)
@@ -2416,6 +2448,8 @@ def main():
         from as2_agent.skills.target82 import configure
         try:
             prepare_child(a)
+            from as2_agent.inspection.continuous85 import configure as configure_patrol
+            configure_patrol(a)
         except (KeyError,ValueError,OSError) as exc:
             print("无法加载巡检底图",exc)
             return 2

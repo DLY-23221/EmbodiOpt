@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from as2_agent.inspection.departure85 import MOVES
+from as2_agent.inspection.pose85 import HOME_FACE_RADIUS_M, HOME_RADIUS_M
 from as2_agent.navigation.grid50 import D, PASSAGE, rot, wrap
 from as2_agent.navigation.lattice50 import corridor56, layers, sweep
 from as2_agent.navigation.recovery57 import yaw_path
@@ -67,11 +68,32 @@ class TurnRecovery:
                     return 'TIGHT'
         return 'REPLAN_OUTSIDE' if outside else 'CLEAR'
 
+    @staticmethod
+    def home_steps(odom,destination):
+        """Rank fixed-heading corrections by progress toward the return area."""
+        local=(destination-odom[:2])@rot(odom[2])
+        choices={}
+        for mode in ('BACKUP','LEFT','RIGHT'):
+            axis,step,_=MOVES[mode]
+            # A rear leg can be shortened. Avoid an outward side step even
+            # when the final heading would have enough turning space.
+            along=float(local@axis)
+            length=min(along,step) if mode=='BACKUP' else step
+            if along>0 and np.linalg.norm(local-np.asarray(axis)*length)<=HOME_FACE_RADIUS_M:
+                choices[mode]=along
+        return sorted(choices,key=choices.get,reverse=True)
+
     @classmethod
-    def home_retreat(cls,scene,angle,odom,destination,radius,status):
+    def home_retreat(cls,scene,angle,odom,destination,radius,status,*,recenter=False):
         candidates=status['reverse_candidates']=[]
         fallback=None
-        for distance in (*SHORT_RETREATS_M,MOVES['BACKUP'][1]):
+        distances=[*SHORT_RETREATS_M,MOVES['BACKUP'][1]]
+        if recenter:
+            # Prefer the shortest leg back into the entry radius, leaving
+            # room for the remaining turn. Never target the exact map point.
+            axis=rot(odom[2])[:,0]
+            distances.sort(key=lambda d:np.linalg.norm(odom[:2]-axis*d-destination)>HOME_RADIUS_M)
+        for distance in distances:
             # Keep the stop allowance inside the same return area. The
             # standard short rear proof checks up to 22 cm, including braking.
             reach=reverse_reach(distance,REVERSE_SHORT_PROBE)
@@ -100,7 +122,8 @@ class TurnRecovery:
                     return True
         return False
 
-    def step(self,planner,r,g,live,bound,pose,odom,diag,point,scan,radius,*,allow_exit=False,aim=None,entry_modes=None):
+    def step(self,planner,r,g,live,bound,pose,odom,diag,point,scan,radius,*,allow_exit=False,aim=None,
+             entry_modes=None,entry_distances=None,home_steps=None):
         checks={}
         status=diag['turn_recovery85']=dict(checks=checks)
         diag['phase']='TURN_BLOCKED'
@@ -112,11 +135,18 @@ class TurnRecovery:
         # be the only way to free the trailing corner.
         sides=('RIGHT','LEFT') if diag['heading85']>0 else ('LEFT','RIGHT')
         options=entry_modes if entry_modes else (*sides,'BACKUP')
+        if home_steps is not None:
+            options=home_steps
+            status['home_steps']=options
         for mode in ([self.active] if self.active else options):
             reverse=mode=='BACKUP'
             kind='BACKUP' if reverse else 'SIDESTEP'
+            # Freeing a pivot and aligning a newly measured doorway are
+            # different goals. Neither goal gets a retry per direction.
+            entry_side=bool(entry_modes and not reverse)
+            budget='DOOR_SIDESTEP' if entry_side else kind
             if not self.active:
-                if kind in self.used:
+                if budget in self.used:
                     checks[mode]='ALREADY_TRIED'
                     continue
                 if reverse:
@@ -136,6 +166,10 @@ class TurnRecovery:
             goal=SimpleNamespace(target=waypoint,range_m=reach,standoff=0.)
             attempt=copy(scene)
             attempt.departure85=mode
+            if entry_side:
+                # Shorten the measured leg only. The full side probe remains mandatory.
+                step=(entry_distances or {}).get(mode,step)
+                attempt.entry_side_m85=step
             if reverse and not allow_exit:
                 attempt.short_probe85=True
             may_exit=allow_exit and reverse and self.fixed is not None
@@ -148,7 +182,8 @@ class TurnRecovery:
             # Find it before constructing the distance, speed and brake proof.
             if reverse and not self.active and self.retreat is None:
                 if not allow_exit:
-                    length=self.home_retreat(scene,diag['heading85'],odom,point.destination,radius,status)
+                    length=self.home_retreat(scene,diag['heading85'],odom,point.destination,radius,status,
+                                             recenter=home_steps is not None)
                     if length is None:
                         results={c['result'] for c in status['reverse_candidates']}
                         checks[mode]=('TURN_STILL_BLOCKED' if 'TURN_STILL_BLOCKED' in results
@@ -216,8 +251,24 @@ class TurnRecovery:
                     status['origin_seq']=r['seq']
                     self.retreat=odom.copy(),length,r['seq']
                 status['distance_m']=length
+                if entry_side:
+                    direction='左' if mode=='LEFT' else '右'
+                    print(f'门口对齐，准备向{direction}移 {length*100:.0f} 厘米，停稳后重新采三帧复核。',flush=True)
             status['direction']=mode
             status['mode']=nav['mode']
+            if starting and home_steps is not None:
+                direction={'BACKUP':'后退','LEFT':'左移','RIGHT':'右移'}[mode]
+                print(f'返程转向后偏出范围，准备保持朝向{direction} {length*100:g} 厘米，再复核位置。',flush=True)
+            if entry_side and 'side63' in nav:
+                status['side63']=nav['side63'].copy()
+                if nav['side63'].get('result')=='REACHED':
+                    self.used.update((kind,budget))
+                if (not starting and nav['mode']=='PREPARE_SIDE'
+                        and planner.side.anchor is not None and nav['side63'].get('result')=='PAUSED'):
+                    status['waiting']='SIDE_RECHECK'
+                    r['nav50'].update(nav)
+                    diag['phase']='ROUTE_PREPARE_SIDE'
+                    return None
             if 'brake63' in nav:
                 status['brake63']=nav['brake63']
             if nav.get('completed_leg67') is not None:
@@ -245,15 +296,20 @@ class TurnRecovery:
                 diag['phase']='STATION_REPLAN'
                 return None
             if action and not reverse:
-                self.used.add(kind)
+                self.used.add(budget)
             r['nav50'].update(nav)
             r['mission78'].update(trial['mission78'])
             if 'rear58' in trial:
                 r['rear58']=trial['rear58']
             diag.update(detail)
             return action
-        if not self.reported:
-            print('到站转向受阻，保留任务。右移、左移、后退复核',
-                  *[checks.get(d) for d in ('RIGHT','LEFT','BACKUP')],flush=True)
+        if home_steps is not None:
+            print('返回区短步调整未通过检查',checks,flush=True)
+        elif not self.reported:
+            if entry_modes and set(entry_modes)=={'BACKUP'}:
+                print('门口退让暂未通过后方复核',checks.get('BACKUP'),flush=True)
+            else:
+                print('到站转向受阻，保留任务。右移、左移、后退复核',
+                      *[checks.get(d) for d in ('RIGHT','LEFT','BACKUP')],flush=True)
             self.reported=True
         return None

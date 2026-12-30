@@ -7,6 +7,7 @@ from as2_agent.navigation.grid50 import wrap
 from as2_agent.navigation.nav50 import Local, approach_command, rollout
 from limits6 import MAX_V, horizon46
 from as2_agent.navigation.side63 import SideStep
+from as2_agent.navigation.pivot61 import OverlapRescan
 from as2_agent.following.trail58 import Trail
 from as2_agent.skills.object79 import STANDOFF
 from as2_agent.navigation.recovery57 import assess, yaw_path
@@ -22,15 +23,17 @@ class TargetRoute:
         self.local = Local(front=standoff-self.face-.36,vmax=max_forward if point_goal else MAX_V,point_goal=point_goal)
         self.trail = Trail()
         self.side = SideStep()
+        self.rescan = OverlapRescan()
         self.scene = None
         self.used_view = False
 
     def reset_leg(self):
         self.side.anchor = None
-        self.trail.segment = None
+        self.rescan.anchor = None
+        self.trail.segment = self.trail.approved = None
         self.local.cancel()
 
-    def approach(self,r,g,s,pose,diag,goal,scan,*,scene):
+    def approach(self,r,g,s,pose,diag,goal,scan,*,scene,travel=False):
         target = s.local(goal.target,pose)
         if self.face:
             target = target*(1.-self.face/max(self.face,np.linalg.norm(target)))
@@ -55,28 +58,61 @@ class TargetRoute:
                                    point_goal=self.point_goal)
 
         nav = None
+        can_rescan = (travel and self.point_goal and recovery and scene.live60 and not retry
+                      and not scene.reverse_hold63 and self.side.anchor is None)
+        if self.rescan.anchor is not None:
+            nav = {}
+            self.rescan.consider(r,s,scene,pose,binding,target,nav,can_rescan)
+        if self.side.escaping and not (travel and recovery and r.get("side63")
+                                      and self.side.anchor[0] == binding):
+            self.reset_leg()
+            nav = dict(mode="SIDE_REPLAN",cmd=[0.,0.,0.])
         # Finish a checked lateral leg under the same task and epoch. The
         # original overlap recovery still owns deliberately blocked departures.
-        if (self.point_goal and recovery and r.get("side63")
+        if (nav is None and self.point_goal and recovery and r.get("side63")
                 and (self.side.anchor is not None or getattr(scene,"marked_entry85",None) is None)
                 and not getattr(scene,"departure85",None) and self.local.back is None
                 and self.local.turn_start is None and self.local.passage.narrow is None
                 and self.local.passage.world is None):
-            candidate = dict(mode="CLEARANCE_SIDE",person=scene.relative(target).tolist(),
-                             cmd=[0.,0.,0.])
+            mode = "ESCAPE_SIDE" if self.side.escaping else "CLEARANCE_SIDE"
+            candidate = dict(mode=mode,person=scene.relative(target).tolist(),cmd=[0.,0.,0.])
             side(candidate)
-            if candidate["mode"] != "CLEARANCE_SIDE":
+            if candidate["mode"] != mode:
                 self.local.cancel()
                 nav = candidate
+            elif mode == "ESCAPE_SIDE":
+                self.reset_leg()
+                nav = dict(mode="SIDE_REPLAN",cmd=[0.,0.,0.])
         if nav is None:
             nav = self.local.decide(scene,pose,r["t_s"],target,np.zeros(2),np.empty((0,2)),
                                     np.asarray(g.twist),seq=r["seq"],applied_forward=r.get("applied57"),
                                     check_rear=rear if scene.live60 else None,try_pivot=side)
+            # A checked forward action, pivot or reverse always has priority.
+            # A spent reverse budget may also trigger a checked lateral
+            # escape, but never treat unknown motion feedback as permission.
+            phase = (nav.get("attempt60") or {}).get("phase")
+            limited = (phase=="NO_REVERSE_FEEDBACK" and "reverse_limit85" in diag)
+            if (travel and self.point_goal and recovery and r.get("side63")
+                    and nav["mode"] in ("NO_ROUTE","OVERLAP","BLOCKED_ENTRY","START_OVERLAP")
+                    and (limited or phase in ("REAR_VETO","SWEEP_VETO","SHORT_OR_CLOSE"))
+                    and not any(nav["cmd"]) and self.side.anchor is None):
+                candidate = dict(mode="ESCAPE_SIDE",person=scene.relative(target).tolist(),cmd=[0.,0.,0.])
+                side(candidate)
+                if "side63" in candidate:
+                    nav["side63"] = candidate["side63"]
+                if candidate["mode"] == "PREPARE_SIDE":
+                    self.local.cancel()
+                    nav.update(candidate)
+            if (can_rescan and nav["mode"]=="OVERLAP" and nav.get("result")=="OVERLAP"
+                    and phase in ("REAR_VETO","SWEEP_VETO","SHORT_OR_CLOSE") and not any(nav["cmd"])):
+                self.rescan.consider(r,s,scene,pose,binding,target,nav,can_rescan)
+                if self.rescan.anchor is not None:
+                    self.local.cancel()
         if nav["mode"] not in ("SIDESTEP","PREPARE_SIDE"):
             self.side.anchor = None
         route = {k:nav[k] for k in ("mode","cmd","route","goal","result","aim62","expanded",
                  "turn_choice85","excluded_edges67",
-                 "attempt60","side63","leg_seq","completed_leg67","width56_m","curvature85",
+                 "attempt60","side63","overlap85","leg_seq","completed_leg67","width56_m","curvature85",
                  "advance85","passage65","clearance85","brake63") if k in nav}
         if self.point_goal and nav.get("result") in ("NARROW_ARC","NARROW_STRAIGHT"):
             route.update({k:nav[k] for k in ("envelope68","opening68","curvature68") if k in nav})

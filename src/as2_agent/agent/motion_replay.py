@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import replace
 import json
 import math
+import re
 from types import SimpleNamespace
 
 import numpy as np
@@ -197,11 +198,31 @@ def _analyse(frame, why, layers, pose, atlas):
     return event
 
 
-def _stops(path):
+def _leg_source(folder):
+    path=folder/"summary.json"
+    if not path.exists():
+        return folder,None
+    summary=json.loads(path.read_text(encoding="utf-8"))
+    span=summary.get("seq_range85")
+    source=summary.get("capture_run85")
+    if span is None and source is None:
+        return folder,None
+    if (not isinstance(span,list) or len(span)!=2 or not all(type(v) is int for v in span)
+            or not 1<=span[0]<=span[1]):
+        raise OSError("巡检回放帧区间无效")
+    if source is not None:
+        if not isinstance(source,str) or not re.fullmatch("[0-9a-f]{32}",source):
+            raise OSError("巡检采集编号无效")
+        folder=folder.parents[1]/("AS2_R6_63_mission_"+source)/"report"
+    return folder,span
+
+
+def _stops(path,span=None):
     try:
         with path.open(encoding="utf-8") as stream:
             events = (json.loads(line) for line in stream)
-            return dict(Counter(e["why"] for e in events if e.get("event")=="STOP" and e.get("why") in BLOCKED))
+            return dict(Counter(e["why"] for e in events if e.get("event")=="STOP" and e.get("why") in BLOCKED
+                                and (span is None or type(e.get("seq")) is int and span[0]<=e["seq"]<=span[1])))
     except (OSError,ValueError,AttributeError,TypeError):
         return None
 
@@ -221,16 +242,19 @@ def _sync(frame, station):
 
 def read_trace(folder, station, goal, atlas, *, observer=None):
     """Scan the timeline once. Select spaced approach frames without using trial outcomes."""
+    folder,span=_leg_source(folder)
     blocked,episodes,quality,stages = (Counter() for _ in range(4))
     events, samples = [], []
     audit = dict(blocked=blocked, episodes=episodes, quality=quality, stages=stages, events=events,
-                 stops=_stops(folder/"drive_events.jsonl"))
+                 stops=_stops(folder/"drive_events.jsonl",span))
     previous, last, clock = None, -1, -1.
     with (folder/"trace.jsonl").open("rb") as stream:
         for line in stream:
             try:
                 frame = json.loads(line)
                 n, seconds = frame["seq"],frame["t_s"]
+                if span is not None and type(n) is int and not span[0]<=n<=span[1]:
+                    continue
                 if (type(n) is not int or n<=last or type(seconds) not in (float,int)
                         or not math.isfinite(seconds) or seconds<=clock):
                     raise ValueError

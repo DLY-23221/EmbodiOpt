@@ -1350,7 +1350,9 @@ class Missions(unittest.TestCase):
             self.assertTrue((Path(tmp)/r["steps"][0]["result"]["image"]).is_file())
             a.video.frames.assert_called_once_with(1)
             a.run_mission.assert_called_once()
+            model.reply.side_effect = ['{"tool":"photo"}']
             self.assertEqual(a.ask("别拍照")["status"],"stopped")
+            self.assertEqual(model.reply.call_args.args[0][-1]["content"],"别拍照")
             a.video.frames.assert_called_once()
             with self.assertRaises(ValueError):
                 parse_action('{"tool":"photo"}')

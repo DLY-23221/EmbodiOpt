@@ -12,14 +12,14 @@ import shutil
 
 import cv2
 
-from as2_agent.agent.vision import ROOT, VideoTools, ZH, resolve_source
+from as2_agent.agent.vision import ROOT, VideoTools, resolve_source
 from as2_agent.agent.report import HEADER, render_turn
 from as2_agent.inspection.assets85 import patrol_atlas
 from as2_agent.skills.target82 import canonical, display_name, parts, spatial, mission_label, open_target, resolve_label
 
 import local43
 
-from as2_agent.agent.prompts import PROMPT, PREVIEW_PROMPT, MOTION_PROMPT, INTENT_REVIEW
+from as2_agent.agent.prompts import PROMPT, PREVIEW_PROMPT, MOTION_PROMPT, LAB_PROMPT, INTENT_REVIEW
 from as2_agent.agent.tools import ACTIVE, VISUAL, parse_action, requested_tools, unique_fields
 
 
@@ -203,23 +203,8 @@ class Agent:
                 return False
         return canonical(target) == label
 
-    def _ask(self, command):
-        if not command.strip() or len(command) > 600 or "<|" in command:
-            raise ValueError("请给出 1 到 600 个字符的任务")
-        self.turn += 1
-        if re.search(r"(?:不(?:要|许|用|准)?|别|禁止|勿|无需)(?:再|自动|主动|给我|帮我)*(?:拍|存图|保存照片|保存图像)", "".join(command.split())):
-            return self.save(dict(command=command,source=str(self.video.source),source_label=self.video.label,
-                                  steps=[],status="stopped",answer="已跳过采集。当前找物与观察工具会保存现场图片。"))
-        if self.video.capture or getattr(self,"lab_atlas",None):
-            from as2_agent.inspection.lab85 import agent_task
-            lab = agent_task(self,command)
-            if lab is not None:
-                return self.save(lab)
-            if getattr(self,"lab_atlas",None) and not self.video.capture:
-                raise ValueError("本次仅启用实验室巡检规划或历史复核，请指定巡检区域。")
-        from as2_agent.skills.mission78 import motion_hint, validate_motion, approach_hint
-        motion_enabled = bool(self.video.capture and self.allow_motion != self.motion_preview)
-        explicit = motion_hint(command) and not re.search(r"不要动|不动|别动|不要走动|禁止移动|不许移动|原地拍",command)
+    def _turn_messages(self, command, motion_enabled, lab_enabled):
+        """Offer session capabilities without inferring a task from the user's words."""
         source = self.video.source
         scope = PREVIEW_PROMPT if self.allow_preview else ""
         if self.video.capture:
@@ -231,6 +216,42 @@ class Agent:
         scope += MOTION_PROMPT if motion_enabled else "\n未启用主动任务，只能使用只读工具。"
         if self.allow_photo:
             scope += '\n{"tool":"photo"} 自主拍一张实机原图保存到本地。仅要求拍照时用它。找物、接近中的拍照由主动工具自动完成。'
+        system = PROMPT + scope
+        if lab_enabled:
+            if self.video.capture:
+                system += LAB_PROMPT
+            else:
+                system = ("仅复核历史采样。" if getattr(self,"lab_replay",False) else "仅离线规划路线。") + LAB_PROMPT
+        messages = [dict(role="system", content=system)]
+        # Never pass a previous operator request as a new movement instruction.
+        if self.history and (not motion_enabled or re.search("上次|刚才|上一轮|上轮",command)):
+            messages.append(dict(role="assistant",content="历史记录（仅供追问参考）\n"+"\n".join(self.history)))
+        messages.append(dict(role="user", content=command))
+        return messages
+
+    def _ask(self, command):
+        if not command.strip() or len(command) > 600 or "<|" in command:
+            raise ValueError("请给出 1 到 600 个字符的任务")
+        self.turn += 1
+        motion_enabled = bool(self.video.capture and self.allow_motion != self.motion_preview)
+        lab_enabled = bool(self.video.capture or getattr(self, "lab_atlas", None))
+        messages = self._turn_messages(command, motion_enabled, lab_enabled)
+        if self.allow_motion:
+            print(f"本轮收到「{command}」", flush=True)
+        first = self.model.reply(messages.copy(), prefix='{"tool":"')
+        if lab_enabled:
+            from as2_agent.inspection.lab85 import agent_task
+            lab = agent_task(self,command,first_reply=first)
+            if lab is not None:
+                return self.save(lab)
+            if getattr(self,"lab_atlas",None) and not self.video.capture:
+                raise ValueError("本次仅启用实验室巡检规划或历史复核，请指定巡检区域。")
+        if re.search(r"(?:不(?:要|许|用|准)?|别|禁止|勿|无需)(?:再|自动|主动|给我|帮我)*(?:拍|存图|保存照片|保存图像)", "".join(command.split())):
+            return self.save(dict(command=command,source=str(self.video.source),source_label=self.video.label,
+                                  steps=[],status="stopped",answer="已跳过采集。当前找物与观察工具会保存现场图片。"))
+        from as2_agent.skills.mission78 import motion_hint, validate_motion, approach_hint
+        explicit = motion_hint(command) and not re.search(r"不要动|不动|别动|不要走动|禁止移动|不许移动|原地拍",command)
+        source = self.video.source
         required = [] if explicit else requested_tools(command)
         # Ordinary searches can use the session grant. Never supply history as a motion instruction.
         if motion_enabled and required in (["find"],["patrol"]) and not re.search(
@@ -246,20 +267,6 @@ class Agent:
         current_view = (self.video.capture and
                         re.search(r"看[见到]|有没?有人|有人吗|眼前|前面有什么|画面里|视野里", command)
                         and not re.search(r"刚才|上次|之前|录像|视频|如果|假如|不要|别", command))
-        if required and not (motion_enabled and required == ["photo"]):
-            scope += "\n本轮需调用的工具包括 " + "、".join(required) + "。取得本轮工具结果前不可声称完成。"
-        memory = "" if explicit or not self.history else "历史记录（仅供追问参考）\n" + "\n".join(self.history) + "\n"
-        system = PROMPT+scope
-        if explicit and motion_enabled:
-            # Only present the actual choices for a single active task. Listing the
-            # passive detector alongside active_find caused false one-frame searches.
-            system = ("你是 AS2 本地助手。理解当前请求，只返回一个 JSON 工具调用，不输出分析。"
-                      "目标类别包括人和物品。找一个人时使用 active_find，target 填人。"
-                      "若用户要求走近任何目标，选择 active_approach。"
-                      '非现场任务、询问、否定或不支持的请求返回 {"tool":"done","answer":"原因"}。'
-                      "以下仅为常见例子，列表外物品也可以找。"+"、".join(ZH)+MOTION_PROMPT)
-        messages = [dict(role="system", content=system),
-                    dict(role="user", content=memory+"本轮任务 "+command)]
         record = dict(command=command, source=str(source) if source else None, source_label=self.video.label, steps=[],
                       status="stopped", answer="未完成，已到达工具调用上限。")
         seen = set()
@@ -272,8 +279,8 @@ class Agent:
 
         errors = 0
         corrections = 0
-        for _ in range(9):
-            raw = self.model.reply(messages, prefix='{"tool":"')
+        for attempt in range(9):
+            raw = first if attempt == 0 else self.model.reply(messages, prefix='{"tool":"')
             try:
                 action = parse_action(raw, allow_active=motion_enabled and not seen, allow_photo=self.allow_photo)
             except ValueError:
@@ -557,10 +564,10 @@ def main():
         print(result["answer"], "\n任务状态", state, "\n本地报告", agent.out / "index.html", flush=True)
         return int(state not in ("COMPLETE", "PLANNED", "PREVIEWED", "REPLAYED", "SESSION_ENDED"))
     while True:
-        command = args.command if args.command is not None else input(f"{title} > ").strip()
-        if command in ("退出", "quit", "exit"):
+        command = args.command if args.command is not None else input(f"{title} > ")
+        if command.strip() in ("退出", "quit", "exit"):
             return 0
-        if not command and args.command is None:
+        if not command.strip() and args.command is None:
             continue
         result = agent.ask(command)
         print(result["answer"], flush=True)

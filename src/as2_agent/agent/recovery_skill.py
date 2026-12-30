@@ -53,11 +53,11 @@ def _validate_text(item, index):
         raise PatchError("PROTECTED", "content", index)
 
 
-def rules(document):
+def rules(document, title=TITLE):
     if not isinstance(document, str) or len(document) > 600:
         raise ValueError("技能文档过长或格式无效")
     lines = document.splitlines()
-    if lines[:2] != [TITLE, ""] or not 1 <= len(lines[2:]) <= MAX_RULES:
+    if lines[:2] != [title, ""] or not 1 <= len(lines[2:]) <= MAX_RULES:
         raise ValueError("技能标题或条数无效")
     items = [line.removeprefix("- ") for line in lines[2:]]
     for line, item in zip(lines[2:], items):
@@ -101,8 +101,8 @@ def _normalize(edit, index):
     return dict(op=op, anchor=anchor, content=content)
 
 
-def patch(document, edits):
-    items = rules(document)
+def patch(document, edits, title=TITLE):
+    items = rules(document, title)
     if not isinstance(edits, list):
         raise PatchError("TYPE")
     if len(edits) > BUDGET:
@@ -128,13 +128,13 @@ def patch(document, edits):
         raise PatchError("RULE_COUNT", count=len(items))
     if len(set(items)) != len(items):
         raise PatchError("DUPLICATE_RULE")
-    result = TITLE + "\n\n" + "".join("- "+text+"\n" for text in items)
-    rules(result)
+    result = title + "\n\n" + "".join("- "+text+"\n" for text in items)
+    rules(result, title)
     return result, normalized
 
 
-def apply(document, edits):
-    return patch(document, edits)[0]
+def apply(document, edits, title=TITLE):
+    return patch(document, edits, title)[0]
 
 
 def binding(data, home=None):
@@ -143,9 +143,12 @@ def binding(data, home=None):
 
 class Store:
     """Only a validated document can be promoted. A candidate folder is never the active pointer."""
-    def __init__(self, database, zone, scope):
+    def __init__(self, database, zone, scope, *, default=DEFAULT):
         if zone not in ZONES or not re.fullmatch("[a-f0-9]{64}",scope):
             raise ValueError("无效技能范围")
+        self.default = default
+        self.title = default.splitlines()[0]
+        rules(default, self.title)
         self.zone = zone
         self.path = Path(database)
         self.key = zone + "/" + scope
@@ -169,21 +172,21 @@ class Store:
             source = db.execute("SELECT source FROM skill_publications WHERE version=? AND scope=? AND digest=?",
                                 (row[0],self.key,row[2])).fetchone() if row else None
         if not row:
-            return DEFAULT, None
+            return self.default, None
         if fingerprint(row[1]) != row[2]:
             raise ValueError("技能版本损坏")
-        rules(row[1])
+        rules(row[1], self.title)
         return row[1], source[0] if source else None
 
     def current(self):
         return self.snapshot()[0]
 
     def install(self, base, document, *, source=None, scores=None):
-        rules(document)
+        rules(document, self.title)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             last = self._last(db)
-            if (last[1] if last else DEFAULT) != base or base == document:
+            if (last[1] if last else self.default) != base or base == document:
                 raise ValueError("当前版本已改变或候选没有变化，请重新验证")
             digest = fingerprint(document)
             # Older databases reuse rowids after rollback. Preserve the release receipts.
@@ -235,7 +238,7 @@ class Store:
                     for e in edits:
                         for k in ("anchor","content"):
                             if e[k]:
-                                rules(TITLE+"\n\n- "+e[k]+"\n")
+                                rules(self.title+"\n\n- "+e[k]+"\n", self.title)
                     recent.append(dict(training=outcome,edits=[
                         {k:e[k] for k in ("op","anchor","content")} for e in edits if e["op"] in OPS]))
                 for op in {e.get("op") for e in edits}.intersection(OPS):

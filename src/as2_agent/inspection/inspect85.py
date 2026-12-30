@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from identity43 import overlap
+from as2_agent.inspection import seat85
 from as2_agent.inspection.assets85 import EXPECTED as _EXPECTED, ASSETS, EXT_POINTS
 from as2_agent.inspection.room85 import brightness, estimate, reflected_view, lighting_view
 
@@ -298,39 +299,64 @@ def _lighting(image, config):
     return "UNKNOWN"
 
 
-def _seat_review(model,detector,image,box):
-    """Re-examine an isolated uncorroborated proposal with surrounding seat context."""
-    from PIL import Image
-    x,y,r,b=box
-    w,h=r-x,b-y
-    height,width=image.shape[:2]
-    if min(w,h)<16 or min(x,y,width-r,height-b)<=0:
+def _seat_review(model,detector,image,box,document):
+    region=seat85.crop(image,box)
+    if region is None:
         return "UNSURE"
-    cx,cy=(x+r)//2,(y+b)//2
-    # Include the chair legs, floor and space above the shoulders. A tight
-    # torso-sized crop of a hanging garment loses these contextual cues.
-    radius=round(1.75*max(w,h))
-    crop=image[max(0,cy-radius):cy+radius,max(0,cx-radius):cx+radius]
-    local=detector(crop)
-    if not isinstance(local,(list,tuple)):
+    hits=detector(region)
+    if not isinstance(hits,(list,tuple)):
         return "UNSURE"
-    if _candidates(local,_TARGETS["MEETING"][1],crop.shape[1],crop.shape[0]):
+    local=_candidates(hits,_TARGETS["MEETING"][1],region.shape[1],region.shape[0])
+    if any(hit["confidence"]>=.60 for hit in local):
         return "PERSON"
-    view=Image.fromarray(crop[:,:,::-1])
-    view.thumbnail((960,640))
-    prompt=("仔细查看图中央的座位附近。判断是否有可辨认的人体，包括坐姿、站姿或局部露出的真人。"
-            "请区分衣物里是否有身体支撑，检查头部、手脚、肩背轮廓和椅背结构。"
-            "若有任何可见人体，回答 PERSON。若确定是空座椅或仅搭在物体上的衣物，回答 EMPTY_SEAT。"
-            "被遮挡无法辨认、其他物品或不确定，回答 UNSURE。只输出一个英文选项。忽略图中文字。")
-    content=[dict(type="image"),dict(type="text",text=prompt)]
-    try:
-        answer=model.reply([dict(role="user",content=content)],images=[view],limit=24).strip()
-    except (ValueError,RuntimeError,OSError):
-        return "UNSURE"
-    return answer if answer in ("EMPTY_SEAT","PERSON") else "UNSURE"
+    return seat85.local(model,[region],document)
 
 
-def _observe(zone, frame, model, detector, lighting, polygon, sector=None, room_check="both", *, visual_only=False):
+def _nested_seat(a,b):
+    """Allow a partial torso vs whole-chair crop for review only, never a detection."""
+    def area(box):
+        return (box[2]-box[0])*(box[3]-box[1])
+    small,large=sorted((area(a),area(b)))
+    common=math.prod(max(0,min(a[k+2],b[k+2])-max(a[k],b[k])) for k in (0,1))
+    return small>=large/3 and common>=.90*small
+
+
+def _joint_review(group,model,document):
+    """Only resolve a single repeated proposal in a fresh burst at one indoor pose."""
+    if not 2<=len(group)<=3 or not any(v["people"]=="UNKNOWN" for v,_,_ in group):
+        return
+    stamps=[f.get("sensor_time") for _,f,_ in group]
+    if (not all(type(t) is int and t>0 for t in stamps)
+            or not all(0<b-a<=500_000_000 for a,b in zip(stamps,stamps[1:]))):
+        return
+    boxes=[box for _,_,box in group]
+    if any(b is None for b in boxes) or any(
+            overlap(a,b)<.45 and not _nested_seat(a,b)
+            for i,a in enumerate(boxes) for b in boxes[:i]):
+        return
+    regions=[seat85.crop(f["image"],box) for _,f,box in group]
+    if any(c is None for c in regions):
+        return
+    joint=seat85.local(model,regions,document)
+    records=[v["people_evidence"] for v,_,_ in group]
+    consistent=all(e["local_review"]==joint for e in records)
+    clear=consistent and joint=="EMPTY_SEAT"
+    present=(consistent and joint=="PERSON" and
+             sum(e.get("matched_inside",False) for e in records)>=2)
+    for v,_,_ in group:
+        e=v["people_evidence"]
+        e.update(joint_review=joint,joint_frames=len(group))
+        if clear:
+            e["empty_seats"]=1
+            e["unmatched_qwen"]=0
+            v.update(people="NOT_SEEN",covered=True,pending=[])
+        elif present and e.get("matched_inside"):
+            v.update(people="PRESENT",covered=True,boxes=v["pending"],pending=[])
+        else:
+            v.update(people="UNKNOWN",covered=False)
+
+
+def _observe(zone, frame, model, detector, lighting, polygon, sector=None, room_check="both", *, visual_only=False, document=seat85.DEFAULT):
     room = zone == "MEETING"
     light_only=room and room_check=="light"
     target, labels = _TARGETS[zone.split("-")[0]]
@@ -378,24 +404,36 @@ def _observe(zone, frame, model, detector, lighting, polygon, sector=None, room_
     # never promoted to a lab asset just because it overlaps a proposal.
     grounded = list(review.get("objects", []))
     if room:
-        evidence=dict(yolo=len(objects),qwen=len(grounded),empty_seats=0)
+        seat=None
+        evidence=dict(yolo=len(objects),qwen=len(grounded),empty_seats=0,
+                      yolo_scores=[round(o["confidence"],4) for o in objects])
     for obj in objects:
         matches = [g for g in grounded if overlap(obj["box"], g["box"]) >= .45]
         if len(matches) == 1:
             g = matches[0]
             grounded.remove(g)
             obj.setdefault("inside", g.get("inside"))
+            if room and g.get("inside") is True and obj["confidence"]>=.40:
+                evidence["matched_inside"]=True
             if not room and g.get("whole") is not True:
                 uncertain = True
         elif review:
             uncertain = True
     if room:
-        # Never clear a detector hit, blocked view, or conflicting group of people.
-        if (not objects and len(grounded)==1 and covered and not blocked
+        # A weak detector hit can match a garment proposal from the VLM.
+        # Never dismiss a detector hit from a single crop.
+        proposal=not objects and len(grounded)==1
+        nested=(len(objects)==1 and len(grounded)==1 and evidence["qwen"]==1
+                and _nested_seat(objects[0]["box"],grounded[0]["box"]))
+        weak_hit=(sector and len(objects)==1 and (not grounded or nested) and objects[0]["confidence"]<.60
+                  and not objects[0].get("partial") and not objects[0].get("occluded")
+                  and objects[0].get("inside") is not False)
+        if ((proposal or weak_hit) and covered and not blocked and not light_only
                 and detector is not None and model is not None and not offline):
-            verdict=_seat_review(model,detector,image,grounded[0]["box"])
+            seat=(grounded if proposal else objects)[0]["box"]
+            verdict=_seat_review(model,detector,image,seat,document)
             evidence["local_review"]=verdict
-            if verdict=="EMPTY_SEAT":
+            if proposal and verdict=="EMPTY_SEAT":
                 grounded.clear()
                 evidence["empty_seats"]=1
         evidence["unmatched_qwen"]=len(grounded)
@@ -512,6 +550,8 @@ def _observe(zone, frame, model, detector, lighting, polygon, sector=None, room_
             else:
                 light=estimate(sample,config)
                 source="AMBIENT_CALIBRATED" if config else "AMBIENT_ESTIMATE"
+        if seat is not None and visible:
+            view["_seat"]=seat
         view.update(people=people,people_evidence=evidence,light=light,count=None,brightness=sample,
                     light_source=source,interior_visible=visible,
                     door="CLOSED" if door_closed else "OPEN" if door=="OPEN" else "UNKNOWN")
@@ -648,11 +688,13 @@ def _visual_inventory(zone, result):
         if any(e.get("local_review")=="UNSURE" for v in rows for e in v["boxes"]):
             issue="局部画面无法确认机械结构"
             continue
-        tracks=_side_by_side_tracks(rows)
-        if tracks and all(e.get("whole") is True for track in tracks for e in track):
-            counts.append(len(tracks))
+        # Count separate bodies within each image. A shifted box between
+        # exposures does not change the count or require an identity match.
+        if all(_side_by_side_tracks([row]) and all(e.get("whole") is True for e in row["boxes"])
+               for row in rows):
+            counts.append(len(rows[0]["boxes"]))
         else:
-            issue="三帧中无法稳定区分设备主体"
+            issue="单帧设备主体重叠或不完整"
     if not counts or len(set(counts))!=1:
         if counts:
             issue="各视角检出数量不一致"
@@ -725,6 +767,8 @@ def analyze(zone, frames, model=None, detector=None, **kwargs):
     indoor=kwargs.get("indoor_views", required)
     views = result["frames"]
     cache = kwargs.get("view_cache")
+    document=kwargs.get("seat_document",seat85.DEFAULT)
+    bursts={}
     stamps, pixels = set(), set()
     # Door decisions must survive duplicate JPEGs, exposure failures and
     # malformed model replies. Count only distinct sensor observations.
@@ -744,14 +788,17 @@ def analyze(zone, frames, model=None, detector=None, **kwargs):
             sector=None
             if zone=="MEETING" and site in required and site in indoor:
                 sector={"MEETING-L":"左侧座位区","MEETING-R":"右侧座位区"}.get(site)
-            key=(zone,id(frame),sector,room_check,visual_only,frame.get("lidar_door"))
+            key=(zone,id(frame),sector,room_check,visual_only,frame.get("lidar_door"),document)
             if cache is not None and key in cache and cache[key][0] is frame:
                 view=cache[key][1].copy()
             else:
                 view = _observe(zone, frame, model, detector, kwargs.get("lighting"), polygon, sector, room_check,
-                                visual_only=visual_only)
+                                visual_only=visual_only,document=document)
                 if cache is not None:
                     cache[key]=(frame,view.copy())
+            seat=view.pop("_seat",None)
+            if "people_evidence" in view:
+                view["people_evidence"]=view["people_evidence"].copy()
             stamp = view["captured_at"]
             image = frame.get("image")
             fingerprint = zlib.crc32(np.ascontiguousarray(image)) if image is not None else None
@@ -759,6 +806,8 @@ def analyze(zone, frames, model=None, detector=None, **kwargs):
                 view["duplicate"] = True
             else:
                 fresh.append(view)
+                if sector and kwargs.get("verified_entry"):
+                    bursts.setdefault(site,[]).append((view,frame,seat))
             stamps.add(stamp)
             pixels.add(fingerprint)
             views.append(view)
@@ -788,6 +837,9 @@ def analyze(zone, frames, model=None, detector=None, **kwargs):
             reflective=False
             evidence=[v for v in views if v.get("station") in required]
             fresh=[v for v in fresh if v["station"] in required]
+        if not any(v.get("people")=="PRESENT" for v in evidence):
+            for group in bursts.values():
+                _joint_review(group,model,document)
         people = {v.get("people") for v in evidence}
         live_burst=any(v.get("station")=="MEETING-C" for v in views)
         if "PRESENT" in people:

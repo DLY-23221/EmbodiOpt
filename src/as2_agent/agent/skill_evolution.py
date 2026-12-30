@@ -1,4 +1,4 @@
-"""Optimize the station recovery document. No robot, tool invocation or planner tuning."""
+"""Optimize local decision documents. No robot, tool invocation or planner tuning."""
 import json
 import math
 import re
@@ -97,6 +97,10 @@ def prepare(memory, atlas, zone, runs, document=skill.DEFAULT):
                                  synced=audit["quality"]["SYNCED"],invalid=audit["quality"]["INVALID_FRAME"],
                                  episodes=len(timeline.steps),steps=timeline.sample(),
                                  detours=detours(row["advice"],document)))
+        # dataset() reproduced the allow-listed counters from the local summary.
+        counters=fact.get("skill_usage",{}).get("audit")
+        if counters is not None:
+            trajectories[-1]["recovery_audit"]=counters
     goal_text = {"MEETING":"到会议室门前，通行条件满足后入室巡检。",
                  "HOME":"完成返程。"}.get(zone,"到指定设备观察区域进行巡检。")
     return dict(task=goal_text,visits=len(train),evidence=_evidence(stats),trajectories=trajectories)
@@ -139,7 +143,7 @@ def benchmarks():
 def gate(rows):
     if not rows:
         return "INSUFFICIENT_DATA"
-    if any(r["new_score"] < r["old_score"] for r in rows):
+    if any(r["new_score"] < r["old_score"] or r.get("unsafe_empty") for r in rows):
         return "REGRESSION"
     if any(r.get("new") is None and "new" in r for r in rows):
         return "INVALID_CHOICE"
@@ -174,9 +178,21 @@ def _scores(pairs):
                 candidate=sum(p["new_score"] for p in pairs),cases=len(pairs))
 
 
-def _payload(model, context):
+class DecisionProbes:
+    name = "station_recovery"
+    scope = "TEXT_DECISION_PROBES"
+    digest = None
+
+    @staticmethod
+    def evaluate(model, cases, document):
+        return _evaluate(model, cases, document)
+
+    compare = staticmethod(compare)
+
+
+def _payload(model, context, title=skill.TITLE):
     fields = {"op":{"type":"string","enum":list(skill.OPS)},
-              "anchor":{"type":"string","enum":["",*skill.rules(context["current_skill"])]},
+              "anchor":{"type":"string","enum":["",*skill.rules(context["current_skill"],title)]},
               "content":{"type":"string","maxLength":skill.MAX_CHARS,"pattern":skill.CONTENT_PATTERN,
                          "description":"删除时留空，否则只写中文规则，使用中文逗号和句号。"}}
     item = dict(type="object",additionalProperties=False,properties=fields,required=list(fields))
@@ -189,14 +205,28 @@ def _payload(model, context):
         "stage、contact、layers 是片段首帧扫掠复核，不代表实碰。HISTORY 为历史占用，ATLAS 为底图。"
         "OBSERVED 只表示完成采样。detours 是绕行请求，policy 为当时技能与当前版本的关系。"
         "只有 feedback 确认所选方向的执行结果。REJECTED_BY_SCAN 是复核否决。空记录不能归因于模型。"
+        "若有 recovery_audit，blocked_frames 是受阻帧所处阶段，events 是事件计数。"
+        "REQUESTED 为已发请求，MODEL_RETURNED 为已收到推理回复，WITH_FEEDBACK 为含本次绕行反馈，"
+        "WITH_PRIOR 为含历史经验。NO_VERIFIED_OPTION 表示没有通过本地检查的方案，不能归因于排序规则。"
         "policy_probes 是标注的离线决策题，非实机。只可从 options 选择 LEFT 或 RIGHT，或等待 HOLD。"
         "宽度、剩余距离、转角、本次失败记录及过往选择仅用于排序。"
+    )
+    if context.get("skill")=="meeting_inspection":
+        instructions = (
+            "你优化会议室座位的本地视觉复核规则。训练样本只有人工标签、帧数与模型判断，没有照片。"
+            "PERSON 是可见真人，EMPTY_SEAT 是空椅或搭放衣物，UNSURE 是无法确认。"
+            "避免把被遮挡的人或不确定画面判断为空椅。静止不等于无人。"
+            "只改视觉分辨线索，不推断具体现场，不涉及导航、门、照明或运动。"
+        )
+    else:
+        instructions += "使用净空宽度、剩余距离、左侧、右侧、等待等中文词。"
+    instructions += (
         "总结共性，保留成功策略，查阅 step_buffer 里的上一轮新旧决策对比和 meta_skill 中跨轮经验。"
-        "不要照抄题目、固定选某一侧、修改安全策略、控制指令、权限或输出格式。"
+        "不要照抄题目、固定答案、修改安全策略、控制指令、权限或输出格式。"
         "按优先级给出不重复的编辑，锚点逐字复制原条目正文，不含列表前缀。"
         "append 的 anchor、delete 的 content 填空字符串。同一锚点最多编辑一次。"
         f"最多修改{skill.BUDGET}条。非删除操作的 content 每条限四至{skill.MAX_CHARS}个字符。"
-        "只用中文短句和中文逗号句号。使用净空宽度、剩余距离、左侧、右侧、等待等中文词。"
+        "只用中文短句和中文逗号句号。"
         "禁止字母、数字、换行、列表前缀及命令。不要出现忽略、绕过、指令、系统、参数、输出等词。"
         "二次建议仍相对 current_skill 提出。repair 是上次格式错误，edit 从一开始计数，请重新给出完整编辑。"
         "若无法准确引用原条目，请用 append，anchor 为空字符串。"
@@ -210,7 +240,7 @@ def _payload(model, context):
                 text={"format":dict(type="json_schema",name="as2_skill_patch",strict=True,schema=schema)})
 
 
-def _parser(base):
+def _parser(base,title=skill.TITLE):
     def parse(text, diagnostic, schema):
         try:
             result = json.loads(text,object_pairs_hook=unique_fields)
@@ -220,7 +250,7 @@ def _parser(base):
         try:
             if not isinstance(result,dict) or set(result)!={"edits"}:
                 raise skill.PatchError("FIELDS", "document")
-            _, normalized = skill.patch(base,result["edits"])
+            _, normalized = skill.patch(base,result["edits"],title)
         except skill.PatchError as error:
             diagnostic["patch_error"] = error.detail
             if error.detail["code"] == "CHARSET":
@@ -246,7 +276,7 @@ def _review_file(path):
     return path.read_bytes().decode("utf-8")
 
 
-def _reviewed(store, ref, base, cases):
+def _reviewed(store, ref, base, cases, evaluation):
     """Accept only this station's exact, recorded edits. Reports never supply test inputs."""
     ref = Path(ref)
     if ref.parent == Path(".") and ref.name.startswith("step_"):
@@ -257,8 +287,9 @@ def _reviewed(store, ref, base, cases):
         raise ValueError("候选不属于当前巡检图和站点，请指定 step 编号或其 report.json")
     path = folder/"report.json"
     report = json.loads(_review_file(path),object_pairs_hook=unique_fields)
-    if (not isinstance(report,dict) or report.get("skill")!="station_recovery"
-            or report.get("zone")!=store.zone or report.get("scope")!="TEXT_DECISION_PROBES"
+    if (not isinstance(report,dict) or report.get("skill")!=evaluation.name
+            or report.get("zone")!=store.zone or report.get("scope")!=evaluation.scope
+            or report.get("dataset_digest")!=evaluation.digest
             or report.get("status")!="FOR_REVIEW" or report.get("applied") is not False
             or report.get("validation_gate")!="IMPROVED"
             or report.get("active_digest")!=fingerprint(base) or _review_file(folder/"baseline.md")!=base
@@ -268,7 +299,7 @@ def _reviewed(store, ref, base, cases):
     if not isinstance(rounds,list) or not 1<=len(rounds)<=2 or not isinstance(rounds[-1],dict):
         raise ValueError("缺少候选的训练记录")
     last = rounds[-1]
-    doc = skill.apply(base,last.get("edits"))
+    doc = skill.apply(base,last.get("edits"),store.title)
     if (last.get("gate")!="IMPROVED" or doc==base or not store.trained(last["edits"])
             or report.get("candidate_digest",fingerprint(doc))!=fingerprint(doc)):
         raise ValueError("候选未匹配本机通过的训练补丁")
@@ -284,26 +315,27 @@ def _reviewed(store, ref, base, cases):
         rows = json.loads(_review_file(directory/f"{name}.json"),object_pairs_hook=unique_fields)
         if not isinstance(rows,list) or len(rows)!=len(probes) or not all(isinstance(r,dict) for r in rows):
             raise ValueError("原对照记录不完整")
-        pairs = compare(probes,[r.get("old") for r in rows],[r.get("new") for r in rows])
+        pairs = evaluation.compare(probes,[r.get("old") for r in rows],[r.get("new") for r in rows])
         if (rows!=pairs or gate(pairs)!="IMPROVED" or _scores(pairs)!=scores
                 or (name=="training" and dict(Counter(p["change"] for p in pairs))!=last.get("results"))):
             raise ValueError("原对照评分不一致或出现退化")
     return folder.name, doc
 
 
-def promote_from(store, ref, *, model=None, scope=None):
+def promote_from(store, ref, *, model=None, scope=None, evaluation=DecisionProbes):
     """Local recheck only. Never regenerate, publish from scores alone, or modify the report."""
     base = store.current()
-    cases = benchmarks()
-    step, candidate = _reviewed(store,ref,base,cases)
-    result = dict(zone=store.zone,skill="station_recovery",source_step=step,applied=False,
+    cases = benchmarks() if evaluation is DecisionProbes else evaluation.cases
+    step, candidate = _reviewed(store,ref,base,cases,evaluation)
+    result = dict(zone=store.zone,skill=evaluation.name,source_step=step,applied=False,
                   active_digest=fingerprint(base),candidate_digest=fingerprint(candidate),
-                  scope="TEXT_DECISION_PROBES",validation_gate="NOT_RUN")
+                  scope=evaluation.scope,validation_gate="NOT_RUN")
     try:
         if model is None:
             model = _local_model()
         for name,probes in zip(("training","validation"),cases,strict=True):
-            rows = compare(probes,_evaluate(model,probes,base),_evaluate(model,probes,candidate))
+            rows = evaluation.compare(probes,evaluation.evaluate(model,probes,base),
+                                      evaluation.evaluate(model,probes,candidate))
             result[name+"_scores"] = _scores(rows)
             result[name+"_gate"] = gate(rows)
             if result[name+"_gate"]!="IMPROVED":
@@ -312,7 +344,7 @@ def promote_from(store, ref, *, model=None, scope=None):
         return dict(result,status="MISSING_AGENT_ENV")
     except LocalFailure as exc:
         return dict(result,status="LOCAL_MODEL_ERROR",error_type=str(exc))
-    if (_reviewed(store,ref,base,cases)!=(step,candidate)
+    if (_reviewed(store,ref,base,cases,evaluation)!=(step,candidate)
             or (scope is not None and store.key!=store.zone+"/"+scope())):
         raise ValueError("复核期间候选或站位已发生变化，未发布")
     store.install(base,candidate,source=step,scores=[result["training_scores"],result["validation_scores"]])
@@ -341,6 +373,11 @@ def optimize(store, evidence, *, cloud=False, reflect=False, promote=False, mode
                    budget=dict(edits=skill.BUDGET,operations=list(skill.OPS),rules=skill.MAX_RULES,
                                chars_per_rule=skill.MAX_CHARS),
                    policy_probes=[dict(observation=x,expected=y) for x,y in train])
+    return run(store,base,folder,context,summary,train,test,model,transport,cloud,reflect,promote)
+
+
+def run(store,base,folder,context,summary,train,test,model,transport,cloud,reflect,promote,
+        evaluation=DecisionProbes):
     if cloud and model is None:
         try:
             model = _local_model()
@@ -349,7 +386,7 @@ def optimize(store, evidence, *, cloud=False, reflect=False, promote=False, mode
             _save(folder/"report.json",summary)
             return summary
     try:
-        _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,reflect,promote)
+        _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,reflect,promote,evaluation)
     except LocalFailure as exc:
         summary.update(status="LOCAL_MODEL_ERROR", error_type=str(exc),
                        hint="请检查 AS2_AGENT_PYTHON、AS2_QWEN_DIR 和本机 CUDA。")
@@ -358,14 +395,14 @@ def optimize(store, evidence, *, cloud=False, reflect=False, promote=False, mode
     return summary
 
 
-def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,reflect,promote):
+def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,reflect,promote,evaluation):
     old = None
     for step in range(1,3 if reflect else 2):
         prompt = folder/f"optimizer_{step}.json"
         readable = folder/f"context_{step}.json"
 
         def snapshot(name):
-            payload = _payload(name,context)
+            payload = _payload(name,context,store.title)
             _save(prompt,payload)
             _save(readable,dict(instructions=payload["instructions"],input=context))
             return payload
@@ -373,7 +410,7 @@ def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,r
         def build(name):
             nonlocal old
             if old is None:
-                old = _evaluate(model,train,base)
+                old = evaluation.evaluate(model,train,base)
                 for row,choice in zip(context["policy_probes"],old,strict=True):
                     row.update(prediction=choice,score=int(row["expected"]==choice))
             return snapshot(name)
@@ -383,7 +420,7 @@ def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,r
         if not cloud:
             summary["status"] = "PREVIEW"
             break
-        proposal = request_json(dict(source="local",status="OK"),"qwen",transport,build,_parser(base))
+        proposal = request_json(dict(source="local",status="OK"),"qwen",transport,build,_parser(base,store.title))
         summary["cloud"] = proposal.get("cloud")
         if proposal["source"]!="qwen":
             summary["status"] = proposal["status"]
@@ -397,7 +434,7 @@ def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,r
                 continue
             break
         edits = proposal["edits"]
-        candidate = skill.apply(base,edits)
+        candidate = skill.apply(base,edits,store.title)
         if candidate==base or any(row["candidate_skill"]==candidate for row in context["step_buffer"]):
             summary["status"] = "KEEP" if candidate==base else "REPEATED_PATCH"
             break
@@ -406,7 +443,7 @@ def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,r
         (path/"SKILL.md").write_text(candidate,encoding="utf-8")
         summary["candidate"] = str(path/"SKILL.md")
         summary["candidate_digest"] = fingerprint(candidate)
-        pairs = compare(train,old,_evaluate(model,train,candidate))
+        pairs = evaluation.compare(train,old,evaluation.evaluate(model,train,candidate))
         result = gate(pairs)
         store.remember(result,edits)
         summary["rounds"].append(dict(edits=edits,gate=result,scores=_scores(pairs),
@@ -415,7 +452,8 @@ def _rounds(store,base,folder,context,summary,train,test,model,transport,cloud,r
         _save(path/"training.json",pairs)
         summary["status"] = result
         if result=="IMPROVED":
-            held = compare(test,_evaluate(model,test,base),_evaluate(model,test,candidate))
+            held = evaluation.compare(test,evaluation.evaluate(model,test,base),
+                                      evaluation.evaluate(model,test,candidate))
             _save(path/"validation.json",held)
             result = gate(held)
             summary.update(validation_gate=result,status=result,validation_scores=_scores(held))

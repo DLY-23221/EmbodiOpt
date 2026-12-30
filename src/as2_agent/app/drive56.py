@@ -377,6 +377,7 @@ class Guard:
         self.reverse_time = 0.0
         self.reverse_limit_m = REVERSE_DISTANCE
         self.failed_reverse = None
+        self.limited_reverse = None
         self.reverse_watch = None
         self.reverse_fault_task = None
         self.reverse_retry = None
@@ -551,6 +552,7 @@ class Guard:
     def cancel_task45(self, why):
         self.identity_wait67 = None
         self.reverse_retry = None
+        self.limited_reverse = None
         previous = self.auto_task
         self.auto_task = self.scan_ref = self.wait34 = self.wait_reason45 = None
         if previous is not None:
@@ -793,6 +795,16 @@ class Guard:
                 return
         self.need_stop = False
 
+    def reverse_status(self):
+        """Publish an exhausted leg separately from a stall eligible for one retry."""
+        limit = self.limited_reverse
+        if limit and self.auto_task != limit["task"]:
+            limit = None
+        return dict(reverse_replan63=self.reverse_replan(),
+                    reverse_hold63=bool(limit or (self.auto_task and self.reverse_fault_task == self.auto_task
+                                                  and self.reverse_retry is None)),
+                    reverse_limit63=limit.copy() if limit else None)
+
     def reverse_replan(self):
         """Only a confirmed standstill may request a new mapped route."""
         retry = self.reverse_retry
@@ -826,6 +838,7 @@ class Guard:
         ):
             self.trial_outcome = None
             self.reverse_retry = None
+            self.limited_reverse = None
             self.wait34 = None
             self.scan_ref = None
             self.operator_task = task
@@ -970,10 +983,12 @@ class Guard:
         if (
             new57 == "BACKUP"
             and verified(p, self.brake_test, self.scan_enabled, self.max_forward)
-            and (self.failed_reverse == (p["task"], new57, p["proof57"]["leg_seq"])
+            and (self.limited_reverse is not None
+                 or self.failed_reverse == (p["task"], new57, p["proof57"]["leg_seq"])
                  or (self.reverse_fault_task == p["task"] and not self.retry_packet(p)))
         ):
-            p = dict(p, valid=False, why="NO_REVERSE_FEEDBACK", cmd=[0.0, 0.0, 0.0])
+            why = "STEP_LIMIT" if self.limited_reverse else "NO_REVERSE_FEEDBACK"
+            p = dict(p, valid=False, why=why, cmd=[0.0, 0.0, 0.0])
             new57 = None
         if (new57 == "BACKUP" and isinstance(p.get("proof57"), dict)
                 and continuation_only(p["proof57"]) and not self.accepts(p)):
@@ -1350,6 +1365,7 @@ class Guard:
                     "PATH_BLOCKED",
                     "TRAJECTORY_BLOCKED",
                     "NO_REVERSE_FEEDBACK",
+                    "STEP_LIMIT",
                     "UNKNOWN_GROUND",
                     "PROCESS_STALE",
                     "TWO_LAYERS",
@@ -1486,6 +1502,8 @@ class Guard:
                     >= (0.45 if self.extra_settle else 0.32)
             ):
                 self.event("QUIET", delay=round(now - self.verify, 3))
+                if self.limited_reverse and self.frame and self.limited_reverse["after"] is None:
+                    self.limited_reverse["after"] = self.frame["seq"]
                 if self.reverse_retry and self.frame and "after" not in self.reverse_retry:
                     self.reverse_retry["after"] = self.frame["seq"]
                 if self.wait34 and self.wait_reason45 in RPC_WAITS:
@@ -1657,6 +1675,13 @@ class Guard:
                             self.event("BACKUP_COMPLETE", leg_seq=job[2], leg_m=round(back_m,4))
                             self.stop("BACKUP_COMPLETE", plan_pause=True)
                             return
+                        # This segment is spent, not completed. A new sequence
+                        # number alone must never grant another reverse budget.
+                        self.limited_reverse = dict(task=job[0], leg=job[2],
+                                                    after=None if self.need_stop else p["seq"],
+                                                    back_m=round(back_m,4), limit_m=round(distance_limit,4),
+                                                    elapsed_s=round(elapsed,3))
+                        self.event("BACKUP_LIMIT", **self.limited_reverse)
                     self.stop("STEP_LIMIT", plan_pause=True)
                     return
         if "search43" in p:
@@ -1773,6 +1798,7 @@ class Guard:
             if self.reverse_watch is not None:
                 self.event("BACKUP_REFERENCE_END", action=p.get("action57") or p["why"])
             self.reverse_watch = self.started_reverse63 = None
+            self.limited_reverse = None
             if p.get("why") == "NAV_DRIVE" or p.get("action57")=="APPROACH" or (self.walk57 and self.walk57[0][1] == "BACKUP"):
                 self.walk57 = None
                 self.reverse_time = 0.
@@ -1887,6 +1913,7 @@ def supervise(
                 settling_for64=c.settling_for64 if c.verify is not None else None,
                 fault35=c.fault,
                 waiting35=c.wait34 is not None,
+                quiet85=check_state(f,now)=="OK" and quiet(f),
                 can_start=c.can_start() and not c.auto_enabled,
                 auto_enabled=c.auto_enabled,
                 scan_enabled=c.scan_enabled,
@@ -1905,9 +1932,7 @@ def supervise(
                 mode=f["mode"] if f else None,
                 cmd=list(c.last),
                 moving57=bool(c.need_stop and now - c.sent <= 0.18),
-                reverse_replan63=c.reverse_replan(),
-                reverse_hold63=bool(c.auto_task and c.reverse_fault_task == c.auto_task
-                                    and c.reverse_retry is None),
+                **c.reverse_status(),
                 inactive_leg63=(c.frame["proof57"].get("leg_seq") if c.frame
                                 and c.frame.get("why") == "BACKUP_NOT_ACTIVE"
                                 and isinstance(c.frame.get("proof57"), dict) else None),

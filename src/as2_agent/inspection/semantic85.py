@@ -321,7 +321,7 @@ def _smooth_route(path, distance, preference, lo, *, first_sigma=11.):
 
 class WallMap:
     """Structural layer from the same verified revision as the station planner."""
-    def __init__(self, walls, lo, *, fine=None, origin=None, floor=None, door=None):
+    def __init__(self, walls, lo, *, fine=None, origin=None, floor=None, door=None, occupied=None):
         self.walls = walls.astype(bool)
         self.lo = lo
         self.floor=None if floor is None else floor.astype(bool)&~self.walls
@@ -334,7 +334,7 @@ class WallMap:
         self.jambs=None if door is None else np.asarray(door,float).reshape(2,2)
         self.detail=None
         if fine is not None:
-            self._index(fine,origin)
+            self._index(fine,origin,occupied)
 
     def binding_pose(self,point,odom,diag):
         """Project a fresh scan using the visit's binding without advancing it twice."""
@@ -406,10 +406,15 @@ class WallMap:
             result.update(map(tuple,cells[free][review].tolist()))
         return result
 
-    def _index(self,grid,origin):
+    def _index(self,grid,origin,occupied):
         """Invert navigation99.coarse once. A touched 2 cm cell keeps its full extent."""
         from as2_agent.mapping.navigation99 import CELL as native
-        ij=np.argwhere(self.walls)
+        # The station atlas projects both structural and other occupied
+        # squares. Resolve their geometry without giving non-wall cells any
+        # authority to reconcile or remove a live lidar return.
+        if occupied is not None and occupied.shape!=self.walls.shape:
+            raise ValueError("占用层与墙面层尺寸不一致")
+        ij=np.argwhere(self.walls if occupied is None else self.walls|occupied.astype(bool))
         xy=ij+self.lo
         start=(xy*50-25)//20
         end=(xy*50+24)//20
@@ -426,10 +431,10 @@ class WallMap:
         ids[tuple(ij[use].T)]=np.arange(use.sum())
         self.detail=ids,(sub[use]+.5)*native,valid[use]&(value[use]!=0),native
 
-    def native_layer(self,relative,pose):
-        """Resolve only nearby structural cells. Retain all other atlas occupancy."""
+    def native_layer(self,relative,pose,*,detail_m=1.25):
+        """Resolve nearby atlas cells with complete sources. Keep all other squares."""
         ids,centres,mask,size=self.detail
-        near=np.flatnonzero((abs(relative)<=1.25).all(1))
+        near=np.flatnonzero((abs(relative)<=detail_m).all(1))
         xy=(relative[near]+pose[:2])/CELL
         ij=np.rint(xy).astype(int)-self.lo
         good=(((ij>=0)&(ij<ids.shape)).all(1)&(abs(xy-np.rint(xy))<1e-6).all(1))
@@ -443,21 +448,28 @@ class WallMap:
         return relative[full],centres[idx][mask[idx]]-pose[:2],size
 
     def original_layer(self,live,pose):
-        """Retain the pre-rasterization squares for mapped wall fringes.
+        """Retain pre-rasterization squares at mapped walls and the nose.
 
         A cell can hold many returns from different headings. Memory.attach
         exposes them only when it tracked every source since the first hit.
         Never trim a square to the mapped wall, even if its centre matches.
         """
-        from as2_agent.navigation.grid50 import D,rot
+        from as2_agent.navigation.grid50 import D,L,rot
         from path6 import MID
-        sources=getattr(live,"scan_sources63",None)
-        if (self.floor is None or not sources or not hasattr(live,"current70")
+        sources=getattr(live,"scan_sources63",{})
+        nose=getattr(live,"nose_sources85",{})
+        if (self.floor is None or not (sources or nose) or not hasattr(live,"current70")
                 or not hasattr(live,"occupied63") or not hasattr(live,"warning63")):
             return None
         room=getattr(live,"room_mask85",None)
         keys=[k for k,(boxes,_,age) in sources.items() if boxes and age>0 and live.occ[k]
               and not live.current70[k] and (room is None or not room[k])]
+        # A 5 cm square can clip the nose after rounding and rotating a
+        # second time. Use every original square AND the current scan.
+        # Only the atlas-bound station view gets this representation.
+        wall_count=len(keys)
+        keys.extend(k for k,(boxes,_,age) in nose.items() if boxes and age>=0 and live.occ[k]
+                    and (room is None or not room[k]))
         if not keys:
             return None
         from as2_agent.navigation.grid50 import M
@@ -473,10 +485,15 @@ class WallMap:
             # A door leaf can be well away from the fixed wall. Preserve
             # the source boxes here too, without snapping them to the jamb.
             near |= (np.linalg.norm(xy[safe,None,:]-self.jambs,axis=2)<=.35).any(axis=1)
+        if nose:
+            front=body[safe]
+            at_nose=(abs(front[:,0]-L)<=D/np.sqrt(2)) & (abs(front[:,1])<.14)
+            near=np.where(np.flatnonzero(safe)>=wall_count,at_nose,near)
         selected[safe]=near & self.floor[at]
         if not selected.any():
             return None
-        boxes=np.asarray([b for i in np.flatnonzero(selected) for b in sources[keys[i]][0]],float)
+        boxes=np.asarray([b for i in np.flatnonzero(selected)
+                          for b in (sources if i<wall_count else nose)[keys[i]][0]],float)
         if boxes.ndim!=2 or boxes.shape[1]!=3 or not np.isfinite(boxes).all():
             return None
         origin=live.pose62
@@ -539,7 +556,7 @@ class WallMap:
         return view
 
 
-def project_fixed(live,pose,fixed):
+def project_fixed(live,pose,fixed,*,detail_m=1.25):
     """Overlay occupied atlas cells in the rolling grid, without adding floor evidence."""
     from as2_agent.navigation.grid50 import rot,inside
     overlay=copy(live)
@@ -558,7 +575,7 @@ def project_fixed(live,pose,fixed):
         model=getattr(live,"structure85",None)
         if model is not None:
             if model.detail is not None:
-                overlay.native85=model.native_layer(overlay.atlas85[1],pose)
+                overlay.native85=model.native_layer(overlay.atlas85[1],pose,detail_m=detail_m)
             overlay.sources85=model.original_layer(live,pose)
             audit=live.structure_audit85
             audit["fine_boxes"]=len(overlay.native85[1]) if overlay.native85 else 0

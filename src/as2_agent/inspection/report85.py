@@ -499,6 +499,10 @@ def _notes(zone, row):
             evidence=sample.get("people_evidence")
             if evidence:
                 detail={"EMPTY_SEAT":"空椅或衣物","PERSON":"可能有人","UNSURE":"无法确认"}.get(evidence.get("local_review"))
+                if evidence.get("yolo_scores"):
+                    yield "行人框置信度 "+"、".join(f"{p:.1%}" for p in evidence["yolo_scores"])
+                if evidence.get("joint_review"):
+                    yield f'同座位 {evidence["joint_frames"]} 帧联合复核　{evidence["joint_review"]}'
                 yield (f'行人检测 {evidence["yolo"]}　视觉候选 {evidence["qwen"]}'
                        + (f'　局部复核为{detail}' if detail else ""))
     if isinstance(row.get("visit"), dict) and row["visit"].get("mode"):

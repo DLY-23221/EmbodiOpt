@@ -12,10 +12,18 @@ from as2_agent.inspection.assets85 import POINT_GOALS, ZONE_NAMES
 
 ZONES = (*ZONE_NAMES, "HOME")
 BLOCKED = ("TURN_BLOCKED", "ROUTE_BLOCKED_ENTRY", "TRAJECTORY_BLOCKED", "PATH_BLOCKED",
-           "ROUTE_NO_ROUTE", "ROUTE_START_OVERLAP", "ROUTE_WAIT_COLLISION", "ROUTE_FINAL_SWEEP")
+           "ROUTE_NO_ROUTE", "ROUTE_OVERLAP", "ROUTE_START_OVERLAP", "ROUTE_WAIT_COLLISION", "ROUTE_FINAL_SWEEP")
 OUTCOMES = ("OBSERVED", "RETURNED", "CANCELLED", "LOCALIZATION_LOST", "MAP_RESET", "NO_ROUTE",
-            "POSE_CONFLICT", "SESSION_ERROR", "START_BLOCKED", "INCOMPLETE", "EXTERIOR_ONLY")
+            "POSE_CONFLICT", "SESSION_ERROR", "START_BLOCKED", "HOME_ADJUST_BLOCKED", "INCOMPLETE", "EXTERIOR_ONLY",
+            "TASK_STOP", "DEFERRED")
 CHECKS = ("OK", "MISMATCH", "UNKNOWN", "UNREACHED")
+DETOURS = ("LEFT","RIGHT","SHIFT_LEFT","SHIFT_RIGHT","FORWARD","BACKUP")
+ADVICE_EVENTS = {"MISSING_CAMERA","NO_VERIFIED_OPTION","REQUESTED","MODEL_RETURNED",
+                 "WITH_FEEDBACK","WITH_PRIOR","UNAVAILABLE","STALE","HOLD","REJECTED_BY_SCAN",
+                 "SELECTED","FEEDBACK"}
+ADVICE_GATES = ADVICE_EVENTS | {"MANEUVER","PROTECTED_AREA","LOCAL_RECOVERY","NO_FLOOR_FIX",
+                               "WAIT_STILL","WAIT_BLOCK","WAIT_TWO_SECONDS","RETRY_PAUSE",
+                               "WAIT_REPLY","NOT_RANKABLE","NOT_IN_APPROACH"}
 
 
 def fingerprint(data):
@@ -48,7 +56,7 @@ def _feedback(events):
             selected = None
         elif status == "SELECTED" and pending:
             choice = event.get("choice")
-            if choice in ("LEFT", "RIGHT") and choice in pending.get("options", {}):
+            if choice in DETOURS and choice in pending.get("options", {}):
                 selected = choice
             else:
                 pending = None
@@ -61,7 +69,7 @@ def _feedback(events):
 
 
 def nearby(history, pose, options):
-    """Relative left/right transfers only to a similar view, never to an unoffered leg."""
+    """A relative maneuver transfers only to a similar view, never to an unoffered leg."""
     counts = {}
     if _pose(pose):
         for origin, choice, reason in history:
@@ -79,7 +87,7 @@ def detour_events(events, current):
         status = e.get("status")
         if status == "REQUESTED":
             options = {}
-            for direction in ("LEFT","RIGHT"):
+            for direction in DETOURS:
                 values = e.get("options",{}).get(direction)
                 if isinstance(values,dict):
                     options[direction] = {
@@ -116,6 +124,16 @@ def _fact(summary):
     fact = dict(outcome=outcome if outcome in OUTCOMES else "OTHER", room=room_evidence(m),
                 issues=[k for k in BLOCKED if k in frames or m.get("phase") == k],
                 frames=frames, detours=list(_feedback(m.get("advice85") or [])))
+    # Keep controller frame counts and accepted task decisions separate from
+    # measured, pose-linked outcomes. A command alone does not prove success.
+    if "task_decisions85" in m:  # Keep the exact, reproducible facts of pre-loop summaries.
+        fact["recovery_actions"]={k:plans[k] for k in ("SIDESTEP","BACKUP","STATION_REPLAN","RELOCALIZING")
+                                  if type(plans.get(k)) is int and 0<plans[k]<=10**8}
+        fact["restored"]=sum(1 for e in (m.get("recovery85") or []) if isinstance(e,dict)
+                             and e.get("status")=="RESTORED")
+        fact["task_choices"]=dict(Counter(e["choice"] for e in (m.get("task_decisions85") or [])
+            if isinstance(e,dict) and e.get("state")=="ACCEPTED" and
+            e.get("choice") in ("REPLAN","RELOCALIZE","WAIT","STOP","DEFER")))
     digest = m.get("advice_skill")
     if isinstance(digest,str) and re.fullmatch("[0-9a-f]{64}",digest):
         requests = detour_events(m.get("advice85") or [],digest)
@@ -125,6 +143,11 @@ def _fact(summary):
             held=sum(r.get("action")=="HOLD" for r in current),
             rejected_by_scan=sum(r.get("review")=="REJECTED_BY_SCAN" for r in current),
             feedback=dict(Counter(r["feedback"] for r in current if "feedback" in r)))
+        audit=m.get("advice_usage85")
+        if isinstance(audit,dict) and all(isinstance(audit.get(k),dict) for k in ("events","blocked_frames")):
+            fact["skill_usage"]["audit"]={
+                k:{name:n for name,n in audit[k].items() if name in allowed and type(n) is int and 0<n<=10**8}
+                for k,allowed in (("events",ADVICE_EVENTS),("blocked_frames",ADVICE_GATES))}
     return fact
 
 
@@ -228,6 +251,8 @@ class Memory:
     def skill_usage(self, atlas, zone, digest):
         totals = dict(loaded_visits=0,requests=0,selected=0,held=0,rejected_by_scan=0)
         feedback = Counter()
+        frames,events = Counter(),Counter()
+        audited = 0
         for _,fact,_,_ in self.records(atlas,zone):
             usage = fact.get("skill_usage",{})
             if usage.get("digest") == digest:
@@ -235,6 +260,12 @@ class Memory:
                 for name in ("requests","selected","held","rejected_by_scan"):
                     totals[name] += usage[name]
                 feedback.update(usage["feedback"])
+                if "audit" in usage:
+                    audited += 1
+                    events.update(usage["audit"]["events"])
+                    frames.update(usage["audit"]["blocked_frames"])
+        if audited:
+            totals["audit"]=dict(visits=audited,events=dict(events),blocked_frames=dict(frames))
         return dict(**totals,feedback=dict(feedback))
 
     def recall(self, atlas, zone):
@@ -242,11 +273,16 @@ class Memory:
 
     @staticmethod
     def summarize(zone, records):
-        groups = {k: Counter() for k in ("outcomes", "issues", "frames", "checks", "counts", "room", "detours")}
+        groups = {k: Counter() for k in ("outcomes", "issues", "frames", "checks", "counts", "room",
+                                       "detours", "recovery_frames", "task_choices")}
+        restored=0
         for _, fact, check, count in records:
             groups["outcomes"][fact["outcome"]] += 1
             groups["issues"].update(fact["issues"])
             groups["frames"].update(fact["frames"])
+            groups["recovery_frames"].update(fact.get("recovery_actions",{}))
+            groups["task_choices"].update(fact.get("task_choices",{}))
+            restored+=fact.get("restored",0)
             if check:
                 groups["checks"][check] += 1
             if count is not None:
@@ -255,7 +291,7 @@ class Memory:
                 groups["room"][fact["room"]] += 1
             for _, _, reason in fact["detours"]:
                 groups["detours"][reason] += 1
-        return dict(zone=zone, visits=sum(groups["outcomes"].values()),
+        return dict(zone=zone, visits=sum(groups["outcomes"].values()),restored=restored,
                     **{key: dict(value) for key, value in groups.items()})
 
 

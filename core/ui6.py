@@ -476,6 +476,7 @@ class Window:
     def mouse(self, event, x, y, flags, param):
         if event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONUP):
             return
+        self.input_source85 = "WINDOW_BUTTON"
         hit = button_at(x, y)
         ref = self.seen or {}
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -511,6 +512,7 @@ class Window:
         cv2.imshow(TITLE, img)
 
     def key(self, key):
+        self.input_source85 = "WINDOW_KEY"
         if key in (27, ord("Q"), ord("q")):
             self.invoke("quit")
         elif key in (32, ord("s"), ord("S")):
@@ -541,6 +543,7 @@ class Window:
     def poll(self):
         key = cv2.waitKeyEx(1)
         if cv2.getWindowProperty(TITLE, cv2.WND_PROP_VISIBLE) < 1:
+            self.input_source85 = "WINDOW_CLOSED"
             self.invoke("quit")
             return
         if key >= 0:

@@ -610,9 +610,10 @@ class Follow(Original):
                     continue
                 if reversing and margin57:
                     if not travel and (tw[0] > 0 or tw[1] or tw[2]):
-                        if not braking_exit(scene, tw, LIMIT, receding=receding):
+                        audit={}
+                        if not braking_exit(scene, tw, LIMIT, receding=receding, audit=audit):
                             meta.update(status="TRAJECTORY_BLOCKED", blocked_stage="reverse_braking",
-                                        measured_twist=list(map(float, tw)))
+                                        measured_twist=list(map(float, tw)), braking_check85=audit)
                             return zero(p, "TRAJECTORY_BLOCKED")
                     widths.append(PASSAGE)
                     continue

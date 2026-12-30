@@ -1589,6 +1589,7 @@ class Navigator:
             fringe62=fringe_mask,
             review62=review62,
             source62=self.obs.source62,
+            edge85=self.obs.edge85 if walls is not None else None,
             structural=self.obs.structural,
             negative=self.obs.negative,
             floor_context=floor_context,

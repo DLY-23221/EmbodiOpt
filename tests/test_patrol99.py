@@ -1,5 +1,6 @@
 """Stage 8 uses measured views without promoting a candidate to the live lab."""
 import sys
+import json
 import unittest
 from pathlib import Path
 import numpy as np
@@ -932,6 +933,46 @@ class PatrolTest(unittest.TestCase):
         np.testing.assert_allclose(tick(5,raw),np.zeros(3))
         fix.correct.assert_called_once()
 
+    def test_incomplete_inspection_cannot_be_downgraded_to_return_only(self):
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        agent=Mock(allow_motion=True,motion_preview=False,lab_replay=False,lab_atlas=ROOT)
+        agent.model.reply.return_value='{"tool":"return_home"}'
+        with patch.object(lab,"agent_return_home") as home:
+            incomplete=("器人的数量，并返回返回点","并返回返回点","小车和机器人的数量，最后回到返回点",
+                        "数量返回固定点","检查一下，并返回","设置返回点然后返回")
+            for text in incomplete:
+                with self.subTest(text=text):
+                    answer=lab.agent_task(agent,text)
+                    self.assertEqual(answer["status"],"stopped")
+                    self.assertEqual(answer["steps"],[])
+                    self.assertIn(text,answer["answer"])
+            self.assertEqual([c.args[0][-1]["content"] for c in agent.model.reply.call_args_list],list(incomplete))
+            home.assert_not_called()
+            for text in ("回到固定返回点","请回家","现在返程","返回返回点","返回","回到返回点吧"):
+                home.return_value={"outcome":"RETURNED"}
+                self.assertEqual(lab.agent_task(agent,text)["status"],"done",text)
+            self.assertEqual(home.call_count,6)
+
+    def test_full_count_request_reaches_qwen_and_both_sites_before_home(self):
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        agent=Mock(allow_motion=True,motion_preview=False,lab_replay=False,lab_atlas=ROOT)
+        zones=["CART","ROBOT"]
+        reply=dict(status="COMPLETE",completed=zones,report="index.html",return_home="RETURNED")
+        with patch.object(lab,"agent_inspect",return_value=reply) as inspect, \
+             patch.object(lab,"agent_return_home") as home:
+            for text in ("检查小车和机器人的数量，并返回返回点","检查小车 再检查机器人数量，最后回到返回点"):
+                agent.model.reply.return_value='{"tool":"inspect_lab","zones":["CART","ROBOT"],"then":"return_home"}'
+                answer=lab.agent_task(agent,text)
+                self.assertEqual(agent.model.reply.call_args.args[0][-1]["content"],text)
+                inspect.assert_called_with(agent,text,zones,require_home=True)
+                self.assertEqual([s["action"]["tool"] for s in answer["steps"]],["inspect_lab","return_home"])
+            agent.model.reply.return_value='{"tool":"return_home"}'
+            self.assertEqual(lab.agent_task(agent,text)["status"],"stopped")
+            home.assert_not_called()
+            self.assertEqual(inspect.call_count,2)
+
     def test_home_tool_dispatches_only_saved_station(self):
         from as2_agent.inspection import lab85 as lab
         from unittest.mock import Mock,patch
@@ -953,6 +994,122 @@ class PatrolTest(unittest.TestCase):
             agent.model.reply.return_value='{"tool":"return_home","pose":[0,0,0]}'
             self.assertEqual(lab.agent_task(agent,"回家")["status"],"stopped")
             visit.assert_not_called()
+
+    def test_model_receives_the_whole_turn_before_any_site_or_return_check(self):
+        import tempfile
+        from as2_agent.agent.runner import Agent
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        zones=["ROBOT","EXT-A","EXT-B","EXT-C"]
+        command="检查机器人数量和三个灭火器是否还在原地，最后返回返回点"
+        reply=dict(status="COMPLETE",report="index.html",completed=zones,return_home="RETURNED")
+        with tempfile.TemporaryDirectory() as tmp,patch.object(lab,"agent_inspect",return_value=reply) as inspect, \
+             patch.object(lab,"agent_return_home") as home:
+            agent=Agent(Mock(),tmp,"as2",allow_motion=True)
+            agent.lab_atlas=ROOT
+            agent.call=Mock(side_effect=AssertionError("unexpected camera search"))
+            agent.model.reply.return_value='{"tool":"inspect_lab","zones":["ROBOT","EXT-A","EXT-B","EXT-C"],"then":"return_home"}'
+            answer=agent.ask(command)
+            self.assertEqual(answer["status"],"done",answer)
+            inspect.assert_called_once_with(agent,command,zones,require_home=True)
+            self.assertEqual([s["action"]["tool"] for s in answer["steps"]],["inspect_lab","return_home"])
+            prompt=agent.model.reply.call_args.args[0][0]["content"]
+            for tool in ("find","inspect_lab","return_home","follow_described_person"):
+                self.assertIn(tool,prompt)
+            for name in lab.ZONE_NAMES:
+                self.assertIn(name,prompt)
+            # Never invent a return grant or accept an unregistered stop.
+            for text,raw in ((command,'{"tool":"return_home"}'),
+                             (command,'{"tool":"inspect_lab","zones":["EXT-D"]}'),
+                             ("检查三个灭火器是否还在原地",'{"tool":"inspect_lab","zones":["EXT-A","EXT-B","EXT-C"],"then":"return_home"}'),
+                             ("原地检查三个灭火器",'{"tool":"inspect_lab","zones":["EXT-A","EXT-B","EXT-C"],"then":"return_home"}'),
+                             ("不要返回固定点",'{"tool":"return_home"}'),
+                             ("别拍照",'{"tool":"photo"}')):
+                with self.subTest(text=text,raw=raw):
+                    agent.model.reply.reset_mock()
+                    agent.model.reply.return_value=raw
+                    result=agent.ask(text)
+                    self.assertEqual(result["status"],"stopped")
+                    self.assertEqual(result["steps"],[])
+                    messages=agent.model.reply.call_args_list[0].args[0]
+                    self.assertEqual(messages[-1],dict(role="user",content=text))
+                    self.assertEqual(messages[0]["content"],prompt)
+            self.assertEqual(inspect.call_count,1)
+            home.assert_not_called()
+
+    def test_camera_proposal_is_not_rewritten_by_station_keywords(self):
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        agent=Mock(allow_motion=True)
+        with patch.object(lab,"agent_inspect") as inspect:
+            for command in ("检查红箱旁的灭火器是否还在原地","三个灭火是否还在原地"):
+                agent.model.reply.return_value='{"tool":"find","target":"灭火器"}'
+                self.assertIsNone(lab.agent_task(agent,command))
+                self.assertEqual(agent.model.reply.call_args.args[0][-1],dict(role="user",content=command))
+            self.assertEqual(agent.model.reply.call_count,2)
+            inspect.assert_not_called()
+
+    def test_return_question_is_not_an_asset_question(self):
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        agent=Mock(allow_motion=True,motion_preview=False,lab_replay=False,lab_atlas=ROOT)
+        agent.model.reply.return_value='{"tool":"inspect_lab","zones":["EXT-A","EXT-B","EXT-C"],"then":"return_home"}'
+        with patch.object(lab,"agent_inspect") as inspect:
+            for text in ("检查三个灭火器是否还在原地，是否返回固定点",
+                         "检查三个灭火器是否还在原地，有就返回固定点",
+                         "检查三个灭火器是否还在原地，最后不要返回固定点",
+                         "原地检查三个灭火器是否还在原地，最后返回固定点",
+                         "只读检查三个灭火器是否还在原地，最后返回固定点",
+                         "是否检查三个灭火器是否还在原地，最后返回固定点"):
+                with self.subTest(text=text):
+                    self.assertEqual(lab.agent_task(agent,text)["status"],"stopped")
+                    self.assertEqual(agent.model.reply.call_args.args[0][-1]["content"],text)
+            inspect.assert_not_called()
+
+    def test_room_questions_preserve_explicit_return_order(self):
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        for command,check,home in (
+                ("检查会议室是否有人、是否开灯，检查完成后返回固定点","both",True),
+                ("检查会议室内是否有人，然后返回固定点","people",True),
+                ("检查会议室的灯是否开着并返回固定点","light",True),
+                ("检查会议室是否有人、是否开灯","both",False)):
+            agent=Mock(allow_motion=True,allow_photo=True,motion_preview=False,lab_replay=False,lab_atlas=ROOT,out=ROOT)
+            action=dict(tool="inspect_lab",zones=["MEETING"],room_check=check)
+            if home:action["then"]="return_home"
+            agent.model.reply.return_value=json.dumps(action)
+            reply=dict(status="COMPLETE",completed=["MEETING"],zones={},pending=0,mismatches=0)
+            if home:reply["return_home"]=dict(outcome="RETURNED")
+            with self.subTest(command=command),patch.object(lab,"selected_map",return_value=(ROOT,{})), \
+                 patch.object(lab,"authorize"),patch.object(lab,"inspection",return_value=(ROOT,reply)) as inspect:
+                result=lab.agent_task(agent,command)
+                self.assertEqual(result["status"],"done",result["answer"])
+                self.assertEqual(agent.model.reply.call_args.args[0][-1]["content"],command)
+                inspect.assert_called_once_with(["MEETING"],agent.model,agent.video,move=True,manual=False,
+                                                room_check=check,require_home=home,atlas=ROOT)
+                self.assertEqual([s["action"]["tool"] for s in result["steps"]],
+                                 ["inspect_lab","return_home"] if home else ["inspect_lab"])
+
+    def test_room_questions_cannot_authorize_uncertain_return(self):
+        from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
+        agent=Mock(allow_motion=True,motion_preview=False,lab_replay=False,lab_atlas=ROOT)
+        agent.model.reply.return_value='{"tool":"inspect_lab","zones":["MEETING"],"then":"return_home"}'
+        with patch.object(lab,"agent_inspect") as inspect,patch.object(lab,"agent_return_home") as home:
+            for command in ("是否返回固定点","是否检查会议室并返回固定点",
+                            "检查会议室是否有人，检查完成后是否返回固定点",
+                            "检查会议室是否有人，再决定是否返回固定点",
+                            "检查会议室是否有人，不要返回固定点",
+                            "检查会议室是否有人，如果没人就返回固定点",
+                            "检查会议室是否有人，有人就返回固定点",
+                            "检查会议室是否有人要求返回固定点",
+                            "检查会议室是否有人返回固定点",
+                            "检查会议室是否开灯，并返回固定点吗"):
+                with self.subTest(command=command):
+                    self.assertEqual(lab.agent_task(agent,command)["status"],"stopped")
+                    self.assertEqual(agent.model.reply.call_args.args[0][-1]["content"],command)
+            inspect.assert_not_called()
+            home.assert_not_called()
 
     def test_inspection_and_home_are_logged_once_in_order(self):
         from as2_agent.inspection import lab85 as lab
@@ -1630,19 +1787,20 @@ class PatrolTest(unittest.TestCase):
         self.assertEqual(result["people"],"UNKNOWN")
         self.assertIn("3 帧疑似行人",result["reason"])
 
-    def test_one_task_selects_only_requested_location(self):
+    def test_one_task_selects_only_model_supplied_location(self):
         from as2_agent.inspection import lab85 as lab
+        from unittest.mock import Mock,patch
         cases={"检查小车数量":"CART","清点机器人":"ROBOT","检查路锥旁的灭火器":"EXT-A",
                "看看红箱旁的灭火器":"EXT-B","检查白门旁的灭火器":"EXT-C","检查会议室":"MEETING"}
-        for command,zone in cases.items():
-            with self.subTest(command=command):
-                self.assertEqual(lab.requested(command),[zone])
+        agent=Mock(allow_motion=True)
+        with patch.object(lab,"agent_inspect",return_value=dict(status="PARTIAL",report="log")) as visit:
+            for command,zone in cases.items():
+                agent.model.reply.side_effect=[json.dumps(dict(tool="inspect_lab",zones=[zone]))]
+                lab.agent_task(agent,command)
+                visit.assert_called_with(agent,command,[zone])
+                self.assertEqual(agent.model.reply.call_args.args[0][-1]["content"],command)
         with self.assertRaises(ValueError):
-            lab.requested("检查白门旁的灭火器A")
-        self.assertEqual(lab.room_task("检查会议室有没有人，灯开没开"),"both")
-        self.assertEqual(lab.room_task("检查会议室里是否有人"),"people")
-        self.assertEqual(lab.room_task("检查会议室的灯开没开"),"light")
-        self.assertEqual(lab.room_task("检查机器人数量和会议室照明"),"light")
+            lab._check_plan(dict(tool="inspect_lab",zones=["EXT-A"],room_check="light"))
 
     def test_single_extinguisher_does_not_require_other_two(self):
         from as2_agent.inspection import report85
@@ -1728,7 +1886,8 @@ class ArrivalEvidence(unittest.TestCase):
         agent.lab_atlas = self.out
         agent.model.reply.return_value = '{"tool":"inspect_lab","zones":["EXT-A","EXT-B","EXT-C"]}'
         agent.call = Mock(side_effect=AssertionError('unexpected generic search'))
-        for command in ('检查三个灭火是不是还在原地','检查三个灭火器是不是还在原地'):
+        for command in ('检查三个灭火是不是还在原地','检查三个灭火器是不是还在原地',
+                        '见 检查三个灭火器是否还在原地','检查三个灭火器是否还在原地'):
             with self.subTest(command=command), patch.object(finder85,'capture',side_effect=AssertionError('unexpected manual capture')):
                 self.session.reset_mock()
                 result = agent.ask(command)
@@ -1761,18 +1920,21 @@ class ArrivalEvidence(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs['move'],not manual)
         self.session.assert_not_called()
 
-    def test_short_form_does_not_expand_an_unrelated_task_or_authorize_extra_stops(self):
+    def test_short_form_does_not_expand_an_unrelated_tool_or_trigger_automatic_return(self):
         from as2_agent.agent.runner import Agent
-        from unittest.mock import Mock
+        from unittest.mock import Mock,patch
         from as2_agent.inspection import lab85
-        agent = Agent(Mock(),self.out,"as2",allow_motion=True)
-        agent.model.reply.return_value = '{"tool":"inspect_lab","zones":["EXT-A"]}'
-        for cmd in ('检查三个灭火系统','检查灭火装置是否还在原地','找一具红色灭火器'):
-            self.assertIsNone(lab85.agent_task(agent,cmd))
-        for cmd in ('不要检查三个灭火是不是还在原地','检查三个灭火是不是还在原地'):
-            result = lab85.agent_task(agent,cmd)
-            self.assertIsNotNone(result)
-            self.assertEqual(result['status'],'stopped')
+        agent=Agent(Mock(),self.out,"as2",allow_motion=True)
+        with patch.object(lab85,"agent_inspect",return_value=dict(status="PARTIAL",report="log")) as visit:
+            for cmd in ("检查三个灭火系统","检查灭火装置是否还在原地","找一具红色灭火器"):
+                agent.model.reply.return_value='{"tool":"find","target":"灭火器"}'
+                self.assertIsNone(lab85.agent_task(agent,cmd))
+            agent.model.reply.return_value='{"tool":"inspect_lab","zones":["EXT-A"]}'
+            self.assertEqual(lab85.agent_task(agent,"不要检查三个灭火是不是还在原地")["status"],"stopped")
+            visit.assert_not_called()
+            cmd="帮忙对一下路锥边那具还在不在"
+            lab85.agent_task(agent,cmd)
+            visit.assert_called_once_with(agent,cmd,["EXT-A"])
         self.session.assert_not_called()
 
     def test_agent_checks_robot_with_same_point_visit_and_saves_photo(self):
@@ -1887,7 +2049,7 @@ class ArrivalEvidence(unittest.TestCase):
         from as2_agent.inspection import lab85
         agent=Agent(Mock(),self.out,"as2",allow_motion=True)
         agent.lab_atlas=self.out
-        agent.model.reply.return_value='{"tool":"inspect_lab","zones":["CART"]}'
+        agent.model.reply.return_value='{"tool":"inspect_lab","zones":["CART"],"then":"return_home"}'
         home=dict(pose=[3.,4.,0.])
         self.session.side_effect=[self.session.return_value,
                                   ([],dict(outcome='RETURNED',pose=[3.306,4.,.14],home_entry_m=.282))]

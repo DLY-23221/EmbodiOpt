@@ -200,6 +200,7 @@ class Memory:
         self.review = np.zeros_like(self.clear)
         self.exact = {}
         self.front_only63 = np.zeros((N,N), bool)
+        self.station_only85 = np.zeros((N,N), bool)
         self.released = np.empty((0, 2), int)
 
     def update(
@@ -220,9 +221,10 @@ class Memory:
         consecutive,
         reviewable=None,
         source62=None,
+        edge85=None,
     ):
         if shift.any():
-            for a in (self.soft, self.clear, self.review, self.front_only63):
+            for a in (self.soft, self.clear, self.review, self.front_only63, self.station_only85):
                 a[:] = np.roll(a, tuple(-shift), axis=(0, 1))
                 for dim, k in enumerate(shift):
                     if k:
@@ -242,6 +244,7 @@ class Memory:
         # mapped into the same world bin. Never generalise a soft edge to its neighbour.
         self.soft &= old
         self.front_only63 &= old
+        self.station_only85 &= old
         if not consecutive:
             self.clear.fill(0)
             self.review.fill(0)
@@ -269,7 +272,14 @@ class Memory:
                 & (abs(local[:, 1]) <= 0.36)
             )
             if source62 is not None:
-                choose &= source62
+                if edge85 is None:
+                    choose &= source62
+                else:
+                    # Keep the same complete provenance accounting, but
+                    # never grant a scan/retreat exception to a nose edge.
+                    nose = choose & edge85 & (abs(local[:, 1]) < .14) & (local[:, 0] <= .50)
+                    scatter(self.station_only85, ij[nose], True)
+                    choose &= source62 | nose
             scatter(self.front_only63, ij[choose & (abs(local[:, 1]) < .14)], True)
             relevant = np.zeros_like(old)
             scatter(relevant, ij[choose], True)
@@ -328,10 +338,14 @@ class Memory:
         # sources for other manoeuvres restricted to the original flanks.
         s.sources62 = {}
         s.scan_sources63 = {}
+        s.nose_sources85 = {}
         for ij, b in self.exact.items():
             if not b or not s.occ[ij]:
                 continue
             item = ([box[:3] for box in b], self.soft[ij].item(), float(t - wall[ij]))
+            if self.station_only85[ij]:
+                s.nose_sources85[ij] = item
+                continue
             s.scan_sources63[ij] = item
             if not self.front_only63[ij]:
                 s.sources62[ij] = item

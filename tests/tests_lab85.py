@@ -429,9 +429,79 @@ class RecoveryAdviceTests(unittest.TestCase):
         for i in range(26):
             self.advice.observe(i*.1, "ROUTE_BLOCKED_ENTRY", "MAP_GAP", np.zeros(3))
 
-    def guide(self,t=2.6,epoch=1):
+    def guide(self,t=2.6,epoch=1,**kwargs):
+        stamp=kwargs.pop("stamp",round(t*10**9))
         return self.advice.guide(self.point,self.scene,np.zeros(3),t,epoch,self.diag,
-                                 pose=np.zeros(3),pair=(self.jpeg,None,None,42),stamp=42)
+                                 pose=np.zeros(3),pair=(self.jpeg,None,None,stamp),stamp=stamp,**kwargs)
+
+    def test_switching_to_door_lane_invalidates_an_ordinary_reply(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.guide()
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"RIGHT"}')))
+        self.assertFalse(self.guide(3.,lane=(np.array([.7,0.]),0.,.65)))
+        self.assertEqual(self.diag["advice85"]["status"],"STALE")
+
+    def test_persistent_grid_overlap_is_counted_and_can_request_advice(self):
+        from as2_agent.agent.memory import BLOCKED
+        self.assertIn("ROUTE_OVERLAP",BLOCKED)
+        for i in range(25):
+            self.advice.observe(i*.1,"ROUTE_OVERLAP","MAP_GAP",np.zeros(3))
+        self.guide()
+        self.assertEqual(self.advice.events[-1]["status"],"REQUESTED")
+        self.assertEqual(self.advice.events[-1]["failures"]["ROUTE_OVERLAP"],25)
+
+    def test_only_rechecked_short_steps_can_be_selected(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        option=dict(leg_m=.08,width_m=.55,remaining_m=1.2,turn_deg=0.)
+        probe=Mock(return_value={"SHIFT_RIGHT":option})
+        self.guide(steps=probe)
+        self.assertIn("SHIFT_RIGHT",self.advice.events[-1]["options"])
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"SHIFT_RIGHT"}')))
+        probe.return_value={}
+        self.assertFalse(self.guide(3.,steps=probe))
+        self.assertEqual(self.diag["advice85"]["status"],"REJECTED_BY_SCAN")
+        self.assertNotIn("recovery_step85",self.diag)
+        self.assertEqual(probe.call_count,2)
+        np.testing.assert_equal(self.point.target,[2.,0.])
+
+    def test_checked_translation_never_overwrites_station_or_guide(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        probe=Mock(return_value={"BACKUP":dict(leg_m=.1,width_m=.5,remaining_m=1.,turn_deg=0.)})
+        self.guide(steps=probe)
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"BACKUP"}')))
+        self.assertFalse(self.guide(2.7,stamp=2600000000,steps=probe))
+        self.assertNotIn("recovery_step85",self.diag)
+        self.assertTrue(self.guide(3.,steps=probe))
+        self.assertEqual(self.diag["recovery_step85"],"BACKUP")
+        np.testing.assert_equal(self.point.target,[2.,0.])
+        np.testing.assert_equal(self.point.destination,[3.,0.])
+
+    def test_door_advice_requires_lane_and_rechecks_before_selection(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        from path6 import MID
+        self.scene.openings85=Mock(occupied63=np.zeros((2*MID+1,2*MID+1),bool),
+                                   warning63=np.zeros((2*MID+1,2*MID+1),bool))
+        self.block()
+        self.diag["reverse_limit85"]=dict(leg=1317,back_m=.097,limit_m=.2,elapsed_s=5.)
+        def guide(t):
+            return self.advice.guide(self.point,self.scene,np.zeros(3),t,1,self.diag,pose=np.zeros(3),
+                    pair=(self.jpeg,None,None,42),stamp=42,lane=(np.array([.52,0.]),0.,.54))
+        self.assertFalse(guide(2.6))
+        payload=json.loads((self.folder/"recovery_request.json").read_text())
+        self.assertAlmostEqual(payload["retreat"]["back_m"],.097)
+        self.assertEqual(set(payload["options"]),{"LEFT","RIGHT"})
+        for xy in self.advice.pending[1].values():
+            self.assertLessEqual(abs(xy[1]),.06)
+            self.assertAlmostEqual(xy[0],.52)
+        model=Mock()
+        model.reply.return_value='{"choice":"LEFT"}'
+        answer(self.folder,model)
+        self.scene.openings85.occupied63[MID+9,MID]=True
+        self.assertFalse(guide(3.))
+        self.assertEqual(self.advice.events[-1]["status"],"REJECTED_BY_SCAN")
 
     def test_only_matching_observed_detours_are_given_to_qwen(self):
         from as2_agent.inspection.recovery_advice85 import answer
@@ -520,6 +590,7 @@ class RecoveryAdviceTests(unittest.TestCase):
         self.advice.guide(self.point,self.scene,np.zeros(3),2.6,1,self.diag,
                           pose=np.zeros(3),pair=(self.jpeg,None,None,41),stamp=42)
         self.assertFalse(list(self.folder.iterdir()))
+        self.assertEqual(self.advice.audit()["events"],{"MISSING_CAMERA":1})
 
     def test_unknown_floor_offers_no_candidate(self):
         from as2_agent.navigation.grid50 import Scene,N
@@ -527,6 +598,36 @@ class RecoveryAdviceTests(unittest.TestCase):
         self.block()
         self.assertFalse(self.guide())
         self.assertFalse(list(self.folder.iterdir()))
+        self.assertEqual(self.advice.audit()["events"],{"NO_VERIFIED_OPTION":1})
+
+    def test_advice_first_stop_reason_does_not_count_an_inference(self):
+        a=self.advice
+        for i,expected in enumerate(("PROTECTED_AREA","NO_FLOOR_FIX","WAIT_STILL","NOT_RANKABLE")):
+            diag={} if i>1 else {"advice_gate85":expected}
+            a.observe(i*.1,"TURN_BLOCKED" if i==3 else "ROUTE_NO_ROUTE",None,
+                      [.1 if i==2 else 0,0,0],diag=diag)
+            self.assertEqual(diag["advice_gate85"],expected)
+        self.assertEqual(a.audit()["events"],{})
+        self.assertEqual(sum(a.audit()["blocked_frames"].values()),4)
+        self.assertEqual(a.events,[])
+
+    def test_request_and_model_return_have_separate_counters_and_memory(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.advice.feedback=[dict(choice="LEFT",reason="SCAN_BLOCKED")]
+        self.guide()
+        self.assertEqual(self.advice.audit()["events"],{"REQUESTED":1})
+        model=Mock()
+        model.reply.return_value='{"choice":"HOLD"}'
+        answer(self.folder,model)
+        context=json.loads(model.reply.call_args.args[0][-1]["content"][-1]["text"])
+        self.assertEqual(context["memory"],self.advice.feedback)
+        self.assertIn("ROUTE_BLOCKED_ENTRY",context["failures"])
+        self.guide(3.)
+        self.assertEqual(self.advice.audit()["events"],{"REQUESTED":1,"MODEL_RETURNED":1,
+                                                        "WITH_FEEDBACK":1,"HOLD":1})
+        self.advice.reset()
+        self.assertEqual(self.advice.audit()["events"]["REQUESTED"],1)
 
 class Visit(_VisitFixture,unittest.TestCase):
     def test_station_cue_before_first_map_and_when_scans_resume(self):
@@ -1500,6 +1601,216 @@ class Visit(_VisitFixture,unittest.TestCase):
         self.assertFalse(vote(self.forward_packets((0.,.0294,.0545,.0745,.0736),
                                                     (.48,.52,.55,-.385,-.088)),.60))
 
+    def blocked_bend(self, station=4.65):
+        """A detour points left and slightly back, as on frame 137."""
+        self.point_mode([station,0.,0.])
+        self.m.wall_map=Mock()
+        self.m.wall_map.reconcile.side_effect=lambda live,*args:live
+        point=self.m.point_visit
+        guide=point.guide
+        def bend(path,pose,odom,**kwargs):
+            if not guide(path,pose,odom,**kwargs):
+                return False
+            point.target=odom[:2]+[-.134,.333]
+            point.range_m=math.dist(point.target,odom[:2])
+            return True
+        point.guide=bend
+        self.m.route80.local.decide=Mock(side_effect=lambda *a,**kw:dict(
+            mode="NO_ROUTE",cmd=[0.,0.,0.],attempt60=dict(trigger="NO_ROUTE",phase="REAR_VETO")))
+        return self.point_actuator()
+
+    def test_blocked_bend_can_side_step_away_and_replan_once(self):
+        h,step=self.blocked_bend()
+        phases=[]
+        for _ in range(54):
+            step([.40,.25])
+            phases.append(h.row["nav50"].get("mode"))
+            self.assertFalse(any(h.guard.last[::2]))
+        self.assertIn("SIDESTEP",phases)
+        self.assertEqual(phases.count("PREPARE_SIDE"),1)
+        self.assertIn("SIDE_REPLAN",phases)
+        self.assertAlmostEqual(h.xy[1],-.08,delta=.011)
+        self.assertFalse(any(h.guard.last))
+
+    def overlap_bend(self,mode="OVERLAP"):
+        h,step=self.blocked_bend()
+        self.m.route80.local.decide.side_effect=lambda *a,**kw:dict(
+            mode=mode,result=mode,expanded=0,cmd=[0.,0.,0.],
+            attempt60=dict(trigger=mode,phase="REAR_VETO"))
+        def feed(obstacle=None,configure=None):
+            def complete(row,g):
+                (configure or h.recovery_scan)(row,g)
+                for name in ("occ","weak","drops"):
+                    row["map17"].setdefault(name,[])
+            return step(obstacle,complete)
+        return h,feed
+
+    def test_grid_overlap_reorients_once_and_replans_from_actual_heading(self):
+        h,step=self.overlap_bend()
+        phases=[]
+        for _ in range(80):
+            step()
+            phases.append(h.row["seek57"]["phase"])
+            self.assertFalse(any(h.guard.last[:2]))
+        self.assertGreater(h.yaw,.16)
+        self.assertLessEqual(h.yaw,.26)
+        self.assertIn("STATION_REPLAN",phases)
+        self.assertEqual(phases[-1],"ROUTE_OVERLAP")
+        self.assertEqual(h.row["nav50"]["overlap85"]["reason"],"ALREADY_TRIED")
+        self.assertFalse(any(h.guard.last))
+
+    def test_grid_overlap_rescan_stops_on_new_collision(self):
+        h,step=self.overlap_bend()
+        for _ in range(22):
+            step()
+            if h.guard.last[2]:
+                break
+        self.assertGreater(h.guard.last[2],0.)
+        step([.35,0.])
+        self.assertFalse(any(h.guard.last))
+        self.assertEqual(h.row["nav50"]["overlap85"]["reason"],"COLLISION")
+
+    def test_actual_start_overlap_never_triggers_grid_rescan(self):
+        h,step=self.overlap_bend("START_OVERLAP")
+        for _ in range(23):
+            step([.35,0.])
+            self.assertFalse(any(h.guard.last))
+            self.assertNotIn("overlap85",h.row["nav50"])
+
+    def test_grid_overlap_rejects_unverified_rear_and_unsettled_base(self):
+        h,step=self.overlap_bend()
+        def rear(row,g):
+            h.recovery_scan(row,g)
+            row["strips57"]["rear"]["raw_ok58"]=False
+        for _ in range(22):
+            step(configure=rear)
+            self.assertFalse(any(h.guard.last))
+        self.assertEqual(h.row["nav50"]["overlap85"]["reason"],"REAR_SCAN")
+        def bad_twist(row,g):
+            h.recovery_scan(row,g)
+            row["path"]["twist"]=[.08,0.,0.]
+        step(configure=bad_twist)
+        self.assertFalse(any(h.guard.last))
+        self.assertEqual(h.row["nav50"]["overlap85"]["reason"],"SETTLE")
+
+    def test_no_route_reports_vetoes_on_both_sides(self):
+        from as2_agent.navigation.recovery57 import observe
+        h,step=self.blocked_bend()
+        def both(row,world):
+            h.recovery_scan(row,world)
+            strip=np.array([[.3,.32,-.4],[.3,-.32,-.4],[-.55,0.,-.40]])
+            row["strips57"]=observe(world,strip,defer_rear=True,sides=True)
+        for _ in range(17):
+            step([.45,0.],both)
+            self.assertFalse(any(h.guard.last))
+        nav=h.row["nav50"]
+        self.assertEqual(nav.get("mode"),"NO_ROUTE")
+        self.assertEqual(nav.get("side63",{}).get("checks"),
+                         {"left":"SIDE_OCCUPIED","right":"SIDE_OCCUPIED"})
+
+    def test_blocked_bend_qwen_uses_station_distance(self):
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice
+        h,step=self.blocked_bend()
+        atlas,jpeg=recovery_inputs()
+        observe=self.m.observe
+        self.m.observe=lambda r,b,j,**kw:observe(r,b,jpeg,**kw)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.m.advice=RecoveryAdvice(Path(tmp),"CART-C",atlas)
+            for _ in range(55):
+                step()
+                self.assertFalse(any(h.guard.last))
+                if self.m.advice.pending:
+                    break
+            self.assertIsNotNone(self.m.advice.pending)
+            self.assertLess(h.row["mission78"]["range_m"],.4)
+            self.assertEqual(h.row["mission78"]["dock_odom_m"],[4.65,0.])
+            self.assertEqual(h.row["nav50"]["mode"],"NO_ROUTE")
+
+    def test_home_escape_left_brakes_for_new_obstacle(self):
+        from as2_agent.navigation.recovery57 import observe
+        self.m.label="HOME"
+        h,step=self.blocked_bend()
+        def mirror(row,world):
+            h.recovery_scan(row,world)
+            strip=np.array([[.3,.32,-.4],[-.55,0.,-.40]])
+            row["strips57"]=observe(world,strip,defer_rear=True,sides=True)
+            row["path"]["map47"]["side63"]=[[x,y] for x in range(-8,9) for y in range(5,8)]
+        for _ in range(20):
+            step([.4,-.25],mirror)
+            if h.guard.last[1]:
+                break
+        self.assertGreater(h.guard.last[1],0.)
+        step([.45,0.],mirror)
+        self.assertFalse(any(h.guard.last))
+        self.assertEqual(h.row["nav50"]["side63"]["reason"],"SIDE_OCCUPIED")
+
+    def test_side_escape_requires_new_exit(self):
+        h,step=self.blocked_bend()
+        for _ in range(12):
+            step([2.,.25])
+            self.assertFalse(any(h.guard.last))
+        self.assertEqual(h.row["nav50"]["side63"]["checks"]["right"],"NO_NEW_EXIT")
+
+    def test_side_escape_requires_covered_ground_and_fresh_scan(self):
+        from path6 import MID
+        h,step=self.blocked_bend()
+        def uncovered(row,world):
+            h.recovery_scan(row,world)
+            world.floor[:,:MID-4]=False
+            row["map17"]["floor"]=[c for c in row["map17"]["floor"] if c[1]>=-4]
+            row["path"]["map47"]["side63"]=[]
+        for _ in range(12):
+            step([.40,.25],uncovered)
+        self.assertFalse(any(h.guard.last))
+        self.assertIn(h.row["nav50"]["side63"]["checks"]["right"],("SIDE_GROUND","SIDE_SWEEP"))
+        step([.40,.25])
+        self.assertEqual(h.row["nav50"]["mode"],"PREPARE_SIDE")
+        self.m.route80.side.escape_stamp+=1000000000
+        step([.40,.25])
+        self.assertEqual(h.row["nav50"]["side63"]["reason"],"STALE_SCAN")
+        self.assertFalse(any(h.guard.last))
+
+    def test_blocked_near_goal_can_request_short_verified_detours(self):
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice
+        h,step=self.blocked_bend(.57)
+        atlas,jpeg=recovery_inputs()
+        observe=self.m.observe
+        self.m.observe=lambda r,b,j,**kw:observe(r,b,jpeg,**kw)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.m.advice=RecoveryAdvice(Path(tmp),"CART-C",atlas)
+            for _ in range(40):
+                step()
+                self.assertFalse(any(h.guard.last))
+                if self.m.advice.pending:
+                    break
+            self.assertIsNotNone(self.m.advice.pending)
+            event=self.m.advice.events[-1]
+            self.assertGreaterEqual(event["blocked_s"],2.)
+            for option in event["options"].values():
+                self.assertLessEqual(option["leg_m"],.57)
+                self.assertLess(option["remaining_m"],.57)
+            self.assertEqual(h.row["nav50"]["mode"],"NO_ROUTE")
+
+    def test_side_escape_requires_a_rear_veto(self):
+        h,step=self.blocked_bend()
+        for phase in ("BRAKE","NO_REVERSE_FEEDBACK","CHECK_REAR"):
+            self.m.route80.local.decide.side_effect=lambda *a,**kw:dict(
+                mode="NO_ROUTE",cmd=[0.,0.,0.],attempt60=dict(phase=phase))
+            for _ in range(13):
+                step([.40,.25])
+                self.assertFalse(any(h.guard.last))
+            self.assertNotIn("side63",h.row["nav50"])
+
+    def test_too_short_rear_path_can_still_open_a_side_exit(self):
+        h,step=self.blocked_bend(.57)
+        self.m.route80.local.decide.side_effect=lambda *a,**kw:dict(
+            mode="NO_ROUTE",cmd=[0.,0.,0.],attempt60=dict(phase="SHORT_OR_CLOSE"))
+        for _ in range(22):
+            step([.4,.25])
+            if h.guard.last[1]:
+                break
+        self.assertLess(h.guard.last[1],0.,h.row["seek57"])
+
     def test_local_planner_only_receives_revalidated_qwen_hint(self):
         from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,answer
         self.point_mode([2.,0.,0.])
@@ -1529,6 +1840,70 @@ class Visit(_VisitFixture,unittest.TestCase):
             self.assertEqual(h.row["seek57"]["recovery_choice85"],"RIGHT")
             self.assertEqual(h.row["mission78"]["dock_odom_m"],[2.,0.])
             self.assertEqual(self.m.result()["advice85"][-1]["status"],"SELECTED")
+
+    def checked_step(self,obstacle,key):
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,answer
+        from as2_agent.navigation.nav50 import Local
+        h,step=self.blocked_bend(1.3)
+        del self.m.route80.local.decide
+        decide=Local.decide
+        def blocked(local,scene,*args,**kw):
+            if getattr(scene,"departure85",None) or local.back is not None or local.turn_start is not None:
+                return decide(local,scene,*args,**kw)
+            return dict(mode="NO_ROUTE",cmd=[0.,0.,0.])
+        with tempfile.TemporaryDirectory() as tmp,patch.object(Local,"decide",blocked):
+            folder=Path(tmp)
+            atlas,jpeg=recovery_inputs()
+            observe=self.m.observe
+            self.m.observe=lambda r,b,j,**kwargs:observe(r,b,jpeg,**kwargs)
+            self.m.advice=RecoveryAdvice(folder,"CART-C",atlas)
+            for _ in range(50):
+                step(obstacle)
+                self.assertFalse(any(h.guard.last))
+                self.assertIsNone(self.m.route80.side.anchor)
+                self.assertIsNone(self.m.route80.local.back)
+                self.assertIsNone(self.m.route80.local.turn_start)
+                if self.m.advice.pending:
+                    break
+            self.assertTrue(self.m.advice.pending,h.row["seek57"])
+            opts=self.m.advice.events[-1]["options"]
+            self.assertIn(key,opts)
+            self.assertNotIn("SHIFT_LEFT",opts)
+            answer(folder,Mock(reply=Mock(return_value=json.dumps(dict(choice=key)))))
+            if key in ("BACKUP","FORWARD"):
+                for _ in range(35):
+                    step(obstacle)
+                    if h.row["seek57"]["phase"]=="STATION_REPLAN":
+                        break
+                self.assertEqual(h.row["seek57"]["phase"],"STATION_REPLAN")
+                distance=opts[key]["leg_m"]
+                self.assertAlmostEqual(h.xy[0],distance*(-1 if key=="BACKUP" else 1),delta=.01)
+                self.assertEqual(self.m.advice.feedback[-1]["choice"],key)
+                self.assertAlmostEqual(self.m.advice.feedback[-1]["net_m"],distance,delta=.01)
+                return
+            step(obstacle)
+            self.assertEqual(h.row["nav50"]["mode"],"PREPARE_SIDE")
+            self.assertFalse(any(h.guard.last))
+            for _ in range(5):
+                p=step([.40,.25])
+                if h.guard.last[1]:
+                    break
+            self.assertLess(h.guard.last[1],0.,p["why"])
+            self.assertEqual(p["reach"],.12)
+            self.assertEqual(h.row["mission78"]["dock_odom_m"],[1.3,0.])
+            step([.40,0.])
+            self.assertFalse(any(h.guard.last))
+            self.assertEqual(h.row["nav50"]["side63"]["reason"],"SIDE_OCCUPIED")
+            self.assertEqual(self.m.advice.feedback[-1]["reason"],"SIDE_OCCUPIED")
+
+    def test_model_step_uses_the_existing_measured_side_leg_and_brakes(self):
+        self.checked_step([.4,.25],"SHIFT_RIGHT")
+
+    def test_model_step_uses_the_existing_rear_trail_and_replans(self):
+        self.checked_step([.4,.25],"BACKUP")
+
+    def test_model_step_uses_fixed_forward_endpoint_and_replans(self):
+        self.checked_step([-.4,.25],"FORWARD")
 
     def test_station_route_reverse_after_handoff_with_blind_rear(self):
         from types import SimpleNamespace
@@ -1589,6 +1964,76 @@ class Visit(_VisitFixture,unittest.TestCase):
         self.assertGreater(h.guard.last[0],0.,h.row["seek57"])
         self.assertGreaterEqual(self.m.planner.call_count,2)
         self.assertEqual(fix.register.call_count,1)
+
+    def partial_retreat_limit(self):
+        self.point_mode([2.,0.,0.])
+        h,step=self.point_actuator()
+        for _ in range(40):
+            step([.40,0.])
+            if h.guard.last[0]<0 and h.xy[0]<-.065:
+                break
+        self.assertLess(h.guard.last[0],0.)
+        leg=h.row["nav50"]["leg_seq"]
+        # Simulate cumulative execution across several interrupted bursts.
+        h.guard.reverse_time=5.01
+        step([.40,0.])
+        self.assertEqual(h.guard.wait_reason45,"STEP_LIMIT")
+        self.assertFalse(any(h.guard.last))
+        self.assertIsNotNone(h.guard.verify)
+        return h,step,leg
+
+    def test_partial_reverse_replans_once_from_stopped_pose(self):
+        h,step,leg=self.partial_retreat_limit()
+        def feedback(row,g):
+            h.recovery_scan(row,g)
+            row.update(h.guard.reverse_status())
+        old_calls=self.m.planner.call_count
+        h.xy[0]=-.097
+        for _ in range(36):
+            settling=h.guard.verify is not None
+            p=step(configure=feedback)
+            if settling:
+                self.assertFalse(p["valid"])
+                self.assertFalse(any(h.guard.last))
+            self.assertNotEqual((p.get("proof57") or {}).get("leg_seq"),leg)
+            if h.guard.last[0]>0:
+                break
+        self.assertGreater(h.guard.last[0],0.,h.row["seek57"])
+        self.assertEqual(self.m.planner.call_count,old_calls+1)
+        self.assertAlmostEqual(self.m.planner.call_args.args[0][0],-.097,places=3)
+        self.assertFalse(h.guard.reverse_status()["reverse_hold63"])
+        self.assertEqual(self.m.result()["reverse_limits85"][-1]["leg"],leg)
+        self.assertFalse(any(e["event"]=="BACKUP_COMPLETE" for e in h.h.events))
+
+    def test_partial_reverse_cannot_restart_on_renumber_or_lost_feedback(self):
+        h,step,leg=self.partial_retreat_limit()
+        self.m.route80.reset_leg()
+        for _ in range(15):
+            step([.40,0.])
+            self.assertFalse(any(h.guard.last))
+        self.assertNotEqual(h.row["nav50"].get("leg_seq"),leg)
+        state=h.guard.reverse_status()
+        self.assertTrue(state["reverse_hold63"])
+        self.assertEqual(state["reverse_limit63"]["leg"],leg)
+        self.assertIsNotNone(state["reverse_limit63"]["after"])
+        h.guard.stop("OPERATOR")
+        self.assertIsNone(h.guard.reverse_status()["reverse_limit63"])
+
+    def test_exhausted_reverse_without_safe_exit_does_not_loop(self):
+        h,step,leg=self.partial_retreat_limit()
+        def feedback(row,g):
+            h.recovery_scan(row,g)
+            row.update(h.guard.reverse_status())
+        self.m.route80.local.decide=Mock(return_value=dict(mode="NO_ROUTE",cmd=[0.,0.,0.],
+                                         attempt60=dict(trigger="NO_ROUTE",phase="NO_REVERSE_FEEDBACK")))
+        for _ in range(15):
+            step(configure=feedback)
+        self.assertEqual(len(self.m.reverse_limits),1)
+        self.m.reverse_limits[0]["t_s"]-=30.
+        p=step(configure=feedback)
+        self.assertFalse(p["valid"])
+        self.assertEqual(self.m.outcome,"RETREAT_BLOCKED")
+        self.assertFalse(any(h.guard.last))
 
     def test_point_reverse_needs_rear_ground(self):
         from path6 import MID
@@ -3152,9 +3597,14 @@ class Runner(unittest.TestCase):
             self.assertIsNone(json.loads((folder/"result.json").read_text())["count"])
 
     def test_negative_movement_rejected(self):
-        from as2_agent.inspection.lab85 import requested
-        for bad in ("不动，只检查小车","不检查小车","检查小车但不要动","演示检查实验室"):
-            with self.assertRaises(ValueError):requested(bad)
+        from as2_agent.inspection import lab85 as lab
+        agent=Mock(allow_motion=True)
+        with patch.object(lab,"agent_inspect") as visit:
+            for bad in ("不动，只检查小车","不检查小车","检查小车但不要动","演示检查实验室"):
+                agent.model.reply.side_effect=['{"tool":"inspect_lab","zones":["CART"]}']
+                self.assertEqual(lab.agent_task(agent,bad)["status"],"stopped")
+                self.assertEqual(agent.model.reply.call_args.args[0][-1]["content"],bad)
+            visit.assert_not_called()
 
     def test_no_follow_without_interlocks(self):
         from as2_agent.app import preview50
@@ -3166,18 +3616,27 @@ class Runner(unittest.TestCase):
             args.remove("--confirm-person")
             with patch("sys.stderr"),self.assertRaises(SystemExit):preview50.parse()
     def test_request(self):
-        from as2_agent.inspection.lab85 import requested
-        self.assertEqual(requested("笨笨，帮我巡检实验室并生成报告"),["CART","ROBOT","EXT-A","EXT-B","EXT-C","MEETING"])
-        self.assertEqual(requested("检查小车和灭火器的数量"),["CART","EXT-A","EXT-B","EXT-C"])
-        self.assertEqual(requested("检查灭火器 C"),["EXT-C"])
-        self.assertEqual(requested("原地检查第三处灭火器"),["EXT-C"])
-        self.assertEqual(requested("检查A点和C点的灭火器"),["EXT-A","EXT-C"])
-        self.assertEqual(requested("检查灭火器 A、B"),["EXT-A","EXT-B"])
-        with self.assertRaises(ValueError):requested("检查灭火器 D")
-        self.assertEqual(requested("检查实验室的小车和机器人"),["CART","ROBOT"])
-        self.assertEqual(requested("请检查会议室还有没有人，灯开没开"),["MEETING"])
-        for bad in ("上次巡检小车是什么时候","检查一下小车，然后跟随穿蓝衣服的人","不要巡检实验室","如果巡检实验室就好了","能不能巡检实验室"):
-            with self.assertRaises(ValueError):requested(bad)
+        from as2_agent.inspection import lab85 as lab
+        agent=Mock(allow_motion=True)
+        examples=[
+            ("笨笨，帮我巡检实验室并生成报告",list(lab.ZONE_NAMES)),
+            ("检查小车和灭火器的数量",["CART","EXT-A","EXT-B","EXT-C"]),
+            ("检查灭火器 C",["EXT-C"]), ("原地检查第三处灭火器",["EXT-C"]),
+            ("检查A点和C点的灭火器",["EXT-A","EXT-C"]), ("检查灭火器 A、B",["EXT-A","EXT-B"]),
+            ("检查实验室的小车和机器人",["CART","ROBOT"]), ("请检查会议室还有没有人，灯开没开",["MEETING"])]
+        with patch.object(lab,"agent_inspect",return_value=dict(status="PARTIAL",report="log")) as visit:
+            for text,zones in examples:
+                raw=json.dumps(dict(tool="inspect_lab",zones=zones))
+                agent.model.reply.side_effect=[raw]
+                lab.agent_task(agent,text)
+                self.assertEqual(visit.call_args.args[1:],(text,zones))
+                self.assertEqual(visit.call_args.kwargs.get("manual",False),text=="原地检查第三处灭火器")
+            visit.reset_mock()
+            for bad in ("上次巡检小车是什么时候","检查一下小车，然后跟随穿蓝衣服的人","不要巡检实验室","如果巡检实验室就好了","能不能巡检实验室"):
+                agent.model.reply.side_effect=['{"tool":"inspect_lab","zones":["CART"]}']
+                self.assertEqual(lab.agent_task(agent,bad)["status"],"stopped")
+            visit.assert_not_called()
+        with self.assertRaises(ValueError):lab._check_plan(dict(tool="inspect_lab",zones=["EXT-D"]))
 
     def test_no_station_round_no_process(self):
         from as2_agent.inspection import lab85 as lab
@@ -3325,9 +3784,10 @@ class Runner(unittest.TestCase):
     def test_meeting_people_never_trigger_follow(self):
         from as2_agent.inspection import lab85 as lab
         agent=Mock(allow_motion=True)
-        agent.model.reply.return_value='{"tool":"inspect_lab","zones":["MEETING"]}'
+        agent.model.reply.side_effect=['{"tool":"inspect_lab","zones":["MEETING"]}']
         with patch('as2_agent.skills.follow_skill85.run_follow') as follow,patch.object(lab,"agent_inspect",
-                return_value=dict(status="COMPLETE",report="r",items={"MEETING":{"people":"PRESENT"}})):
+                return_value=dict(status="COMPLETE",report="r",completed=["MEETING"],pending=0,
+                                  items={"MEETING":{"people":"PRESENT"}})):
             result=lab.agent_task(agent,"检查会议室有没有人")
             follow.assert_not_called()
             self.assertEqual(result["status"],"done")
@@ -3360,10 +3820,10 @@ class Runner(unittest.TestCase):
             self.assertFalse((folder/"report.pdf").exists())
             self.assertTrue(Path(result["daily_csv"][0]).is_file())
 
-    def test_confirmation_rejects_conflicting_command(self):
+    def test_invalid_zone_cannot_be_added_to_a_valid_inspection(self):
         from as2_agent.inspection import lab85 as lab
         agent=Mock(allow_motion=True)
-        agent.model.reply.return_value='{"tool":"inspect_lab","zones":["ROBOT","MEETING"]}'
+        agent.model.reply.side_effect=['{"tool":"inspect_lab","zones":["UNKNOWN","MEETING"]}']
         with patch.object(lab,"agent_inspect") as action:
             result=lab.agent_task(agent,"检查会议室有没有人")
             action.assert_not_called()
@@ -3494,7 +3954,8 @@ class Runner(unittest.TestCase):
         from as2_agent.agent.runner import Agent
         with tempfile.TemporaryDirectory() as d:
             a=Agent(Mock(),d,"as2",allow_motion=True)
-            a.model.reply.return_value='{"tool":"inspect_lab","zones":["CART"]}'
+            plan='{"tool":"inspect_lab","zones":["CART"]}'
+            a.model.reply.return_value=plan
             with patch('as2_agent.inspection.lab85.agent_inspect',return_value=dict(report="test",status="PARTIAL")) as run:
                 a.ask("检查小车数量")
                 run.assert_called_once()

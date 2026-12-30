@@ -412,6 +412,24 @@ def preview_route(folder, snap, grid, lo, zones, pose=None, *, home=False, start
         else:
             pose = snap.data["stations"][stops(snap.data, [start])[0]]
     room = meeting_visit(folder, (None, None, grid, lo, snap.data)) if 'MEETING' in zones else None
+    if pose is not None and sem.in_room(snap.data,pose) and (home or zones):
+        from as2_agent.inspection.meeting85 import MeetingExit
+        if home and not read_home(folder,snap.data):
+            raise ValueError("当前巡检图未设置固定返回点。")
+        if zones and zones[0]=="MEETING":
+            raise ValueError("本轮会议室巡检需从门外开始")
+        template=room or meeting_visit(folder,(None,None,grid,lo,snap.data))
+        if template is None:
+            raise ValueError("已定位在会议室内，缺少已标定的出门路线")
+        leg=MeetingExit(template)
+        approach=leg.plan_approach(lambda a,b:sem.plan(folder,a,b,expected_revision=snap.revision,
+                              rolling=True,start_grid=(grid,lo)),pose,leg.entry_plan[0],None)
+        xy=[list(map(float,q[:2])) for q in approach]
+        return dict(revision=snap.revision,stops=["EXIT_STAGING"],start=pose,live=False,
+                    paths=[dict(end="EXIT_STAGING",xy=xy,metres=round(sum(math.dist(a,b)
+                                for a,b in zip(xy,xy[1:])),3))],
+                    pending_exit85=leg.entry_plan[:,:2].tolist(),
+                    conditional=stops(snap.data,zones)+(["HOME"] if home else []))
     return plan(folder, snap, zones, pose, home=home, start_grid=(grid, lo),
                 entry_plan=room.entry_plan if room else None)
 
@@ -456,7 +474,9 @@ def offline(agent,zones,*,room_check='both',home=False,start=None):
             answer+=f'从{origin}算起，候选路线共 {length:.2f} 米。'
         if 'CART' in zones:
             answer+='正式巡检需到 CART-C 停稳拍照，起点画面不计作到站。'
-        if result['conditional']:
+        if result.get("pending_exit85"):
+            answer+="里程只计至门内复核点，出门需重新核实通行条件。"
+        elif result['conditional']:
             what={'both':'人员和照明','people':'人员','light':'照明'}[room_check]
             answer+=f'会议室检查{what}。'
             if result.get('pending_entry85'):

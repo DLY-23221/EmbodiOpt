@@ -1,4 +1,4 @@
-"""One station per AS2 session. Atlas visits use a fixed odometry goal."""
+"""One navigation leg per Station. Atlas visits use a fixed odometry goal."""
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from copy import copy
@@ -7,19 +7,21 @@ import math
 import cv2
 import numpy as np
 from follow17 import zero
-from as2_agent.navigation.grid50 import wrap,rot
+from as2_agent.navigation.grid50 import PASSAGE,wrap,rot
 from place47 import CELL
 from as2_agent.inspection.semantic85 import StartBlocked,project_fixed
 from limits6 import MAX_V
 from as2_agent.skills.mission_route80 import TargetRoute
 from as2_agent.inspection.turn_recovery85 import TurnRecovery
 from as2_agent.inspection.doorway85 import DoorView
-from as2_agent.inspection.meeting85 import APPROACH_GAP_NS, EXTERIOR_VIEW_RAD, approach_area, approach_view, exterior_view
+from as2_agent.inspection.meeting85 import (APPROACH_GAP_NS, DOOR_DETAIL_M, EXTERIOR_VIEW_RAD, SILL_OBSERVE_S, MeetingExit,
+                                             approach_area, approach_view, exterior_view, sill_view)
 from as2_agent.inspection.visit_scan85 import VisitScan
 from as2_agent.inspection.route_review85 import RouteReview
 from as2_agent.navigation.proof57 import mission_clear
 from as2_agent.navigation.recovery57 import Search,assess,yaw_path
-from as2_agent.inspection.pose85 import EQUIPMENT_STATIONS, arrival_radius, blocked_view, heading_limit as station_heading, station_error
+from as2_agent.inspection.pose85 import (EQUIPMENT_STATIONS, HOME_ADJUST_RADIUS_M,
+                                       arrival_radius, blocked_view, heading_limit as station_heading, station_error)
 from as2_agent.inspection.assets85 import POINT_GOALS, ZONE_NAMES
 
 TZ = timezone(timedelta(hours=8))
@@ -101,6 +103,7 @@ class PointVisit:
     def __init__(self,room=()):
         self.room=np.asarray(room,float).reshape(-1,2)
         self.portal=None
+        self.inside=False
         self.origin=None
         self.index=0
         self.target=None
@@ -158,7 +161,12 @@ class PointVisit:
         overlay=copy(scene)
         occupied=np.zeros_like(scene.occ,np.uint8)
         if self.portal is None:
-            cv2.fillPoly(occupied,[cells[:,::-1].astype(np.int32)],1)
+            if self.inside:
+                occupied.fill(1)
+                cv2.fillPoly(occupied,[cells[:,::-1].astype(np.int32)],0)
+                cv2.polylines(occupied,[cells[:,::-1].astype(np.int32)],True,1,1)
+            else:
+                cv2.fillPoly(occupied,[cells[:,::-1].astype(np.int32)],1)
         else:
             line=scene.cells(scene.local(self.portal,odom))
             cv2.polylines(occupied,[line[:,::-1].astype(np.int32)],False,1,1)
@@ -541,11 +549,15 @@ class Station(Search):
         self.previous_floor85=self.stopped_floor85=None
         self.rear_atlas85=None
         self.advice=None
+        self.request_fix=False
+        self.reverse_limits=[]
         self.point_visit=None
         self.door_view=None
         self.meeting=None
+        self.exit_template=self.exit_log=None
         self.corrections=[]
         self.entry_m=None
+        self.home_retried=False
 
     def start_point_visit(self,fix,room=(),*,max_forward=MAX_V):
         if self.operation!="visit" or self.label not in POINT_GOALS or self.goal_pose is None:
@@ -558,6 +570,10 @@ class Station(Search):
         self.route80=TargetRoute(point_goal=True,max_forward=max_forward)
 
     def reset_door_view(self):
+        if self.meeting and self.meeting.exiting:
+            self.meeting=MeetingExit(self.exit_template)
+            self.door_view=self.meeting.door
+            return
         data=self.cart_fix.reference[4]
         door=data["zones"]["MEETING"]["door"]
         info=data.get("station_info",{}).get(self.label,{})
@@ -802,6 +818,16 @@ class Station(Search):
         self.settled+=1
         return self.settled>=5
 
+    def retry_home_approach(self,diag):
+        """Bound full turn-and-approach retries after losing the settled radius."""
+        if self.home_retried:
+            self.outcome="HOME_ADJUST_BLOCKED"
+            self.hold(diag,self.outcome)
+            return False
+        self.home_retried=True
+        self.entry_m=diag["home_entry_m"]=None
+        return True
+
     def station_pivot(self,r,diag,angle,arc):
         cmd=[0.,0.,math.copysign(.18,angle)]
         if not self.obstacles.clearance(r,diag,cmd,"station",reach=0.):
@@ -818,7 +844,7 @@ class Station(Search):
             point.set_portal(room.data["zones"]["MEETING"]["door"])
             scene=self.wall_map.reconcile(live,pose,diag) if self.wall_map is not None else live
             bound=point.planning_scene(scene,np.asarray(g.diag["odom30"]))
-            return project_fixed(bound,pose,self.turn_recovery.fixed)
+            return project_fixed(bound,pose,self.turn_recovery.fixed,detail_m=DOOR_DETAIL_M)
         return entry_scene if self.turn_recovery.fixed is not None else None
 
     def door_sample(self,g,pose,diag,live):
@@ -826,6 +852,33 @@ class Station(Search):
         project=self.door_projector(g,pose,diag,live)
         return room.sample(self.door_view,live,pose,self.pair[3],evidence=g.diag,
                            project=project,measurement=diag.get("entry85"))
+
+    def withdraw_sill(self,r,g,live,bound,pose,odom,diag):
+        """Re-use the measured retreat controller. No pivot, sidestep or entry."""
+        room=self.meeting
+        action=self.turn_recovery.step(self.route80,r,g,live,bound,pose,odom,diag,
+            self.point_visit,self.obstacles,0.,allow_exit=True,entry_modes={"BACKUP":pose[2]})
+        self.phase=diag["phase"]
+        if action:
+            if action[0]!="BACKUP":
+                self.invalidate()
+                self.outcome="DOOR_UNVERIFIED"
+                return self.hold(diag,self.outcome)
+            self.allowed=action[0]
+            self.motion_scene=self.route80.scene
+            return action
+        if r["nav50"].get("completed_leg67") is not None:
+            room.withdrawals.append(dict(seq=r["seq"],pose=list(pose)))
+            room.withdrawing=False
+            room.sill_since=r["t_s"]
+            self.turn_recovery.reset()
+            self.reset_door_view()
+            self.invalidate()
+            return self.hold(diag,"STATION_REPLAN")
+        if not self.turn_recovery.active and r["t_s"]-room.sill_since>=2*SILL_OBSERVE_S:
+            self.invalidate()
+            self.outcome="DOOR_UNVERIFIED"
+            return self.hold(diag,self.outcome)
 
     def crossing_in_motion(self,r,g,pose,diag,live):
         """Join the approach to the indoor route on the third clear scan."""
@@ -880,6 +933,15 @@ class Station(Search):
                 and meta.get("epoch")==point.epoch
                 and point.stamp==r["stamp_ns"]==g.diag.get("scan_ns"))
 
+    def stop_exit(self,diag,reason):
+        self.invalidate()
+        self.allowed=None
+        self.samples.clear()
+        self.point_visit.portal=None
+        self.outcome=reason
+        self.exit_log=dict(status=reason,door=self.meeting.result() if self.meeting else None)
+        return self.hold(diag,reason)
+
     def capture(self,r,g,pose,diag,live=None):
         equipment=self.operation=="visit" and self.label in EQUIPMENT_STATIONS
         if self.blocked_photo:
@@ -902,7 +964,7 @@ class Station(Search):
                                 float(wrap(angle+self.teach_origin[2]))]
         if self.operation in ("teach","teach-turn","locate"):
             self.outcome="LOCATED"
-        elif self.operation=="visit" and self.label=="HOME":
+        elif self.operation=="visit" and self.label=="HOME" and not self.meeting:
             self.outcome="RETURNED"
         else:
             room=self.meeting
@@ -922,7 +984,10 @@ class Station(Search):
                     if target is not None:
                         self.point_visit.set_portal(room.data["zones"]["MEETING"]["door"])
                         self.set_destination(target)
-                        print("门口复核通过，前往室内观察点",room.station,flush=True)
+                        if room.exiting:
+                            print("门内三帧通行复核通过，沿已检查路线出门。",flush=True)
+                        else:
+                            print("门口复核通过，前往室内观察点",room.station,flush=True)
                         return self.hold(diag,"STATION_REPLAN")
                     if room.index:
                         self.samples=room.saved+self.samples
@@ -932,7 +997,14 @@ class Station(Search):
                         if room.realign or room.adjustments:
                             self.settled=0
                         diag["entry_retry85"]=room.retries[-1] if room.retries else dict(state="REALIGN")
+                        turn=diag["entry_retry85"].get("turn_deg")
+                        if turn is not None:
+                            side="左" if turn>0 else "右"
+                            print(f"原穿门方向受阻，尝试向{side}微调 {abs(turn):.2f}°，停稳后重新采三帧复核。",flush=True)
                         return self.hold(diag,"STATION_REPLAN")
+                    if room.exiting:
+                        unverified=not room.anchor or room.state in ("INCOMPLETE","EXIT_UNVERIFIED")
+                        return self.stop_exit(diag,"EXIT_UNVERIFIED" if unverified else "EXIT_BLOCKED")
                     print("会议室门口复核",room.state,"已取景",len(self.samples),"帧",flush=True)
                 self.outcome="EXTERIOR_ONLY" if room and not room.index else "OBSERVED"
                 if (self.outcome=="OBSERVED" and live is not None and self.floor_fix85(r,g)
@@ -979,13 +1051,18 @@ class Station(Search):
             return "SIDE"
         if local.passage.narrow is not None:
             return "NARROW"
-        if local.turn_start is not None or abs(yaw_rate)>.24:
+        if local.turn_start is not None or self.route80.rescan.anchor is not None or abs(yaw_rate)>.24:
             return "TURN"
         return None
 
     def begin_recovery(self,r,g,diag,cause):
         """Retain the station goal only. Never bridge a broken map transform."""
         self.previous_floor85=None
+        if self.meeting and self.meeting.exiting:
+            # No crossing permission survives an odometry or registration break.
+            if self.meeting.index:
+                return self.stop_exit(diag,"EXIT_UNVERIFIED")
+            self.meeting=self.door_view=None
         meta=g.diag.get("map47") or {}
         point=self.point_visit
         if self.recovery is None:
@@ -1040,6 +1117,37 @@ class Station(Search):
         if not self.record_pose(pose,r["t_s"]):
             return "POSE_JUMP"
 
+    def replan_limited_reverse(self,r,scene,pose,diag):
+        """Consume one stopped leg, keeping the destination and any verified portal."""
+        limit=r.get("reverse_limit63")
+        if not limit or limit["task"]!=r["task"]:
+            return False
+        scene.reverse_hold63=True
+        diag["reverse_limit85"]=limit
+        if limit["after"] is None or r["seq"]<=limit["after"]:
+            self.allowed=None
+            self.hold(diag,"BACKUP_SETTLE")
+            return True
+        now=r["t_s"]
+        if self.reverse_limits and self.reverse_limits[-1]["leg"]==limit["leg"]:
+            # The supervisor clears the latch on acknowledged non-reverse
+            # motion. Bound a stationary failure even if no detour can be offered.
+            if now-self.reverse_limits[-1]["t_s"]>=30.:
+                self.allowed=None
+                self.invalidate()
+                self.outcome="RETREAT_BLOCKED"
+                self.hold(diag,self.outcome)
+                return True
+            return False
+        self.reverse_limits.append(dict(limit,t_s=now,pose=list(pose)))
+        self.point_visit.remember_retreat(self.route,pose,scene=scene,now=now,leg=limit["leg"])
+        self.invalidate()
+        self.turn_recovery.retreat=None
+        self.allowed=None
+        self.hold(diag,"STATION_REPLAN")
+        print(f"倒车段 {limit['leg']} 已达执行上限，净后退 {limit['back_m']:.2f} 米，已停稳，从当前位姿重新规划。",flush=True)
+        return True
+
     def inspect57(self,r,g,s):
         diag=r["seek57"]=dict(phase="LOCATING",state=r["state"])
         if self.operation in ("survey","track"):
@@ -1066,6 +1174,10 @@ class Station(Search):
             return None
         point=self.point_visit
         underway=point is not None and point.origin is not None
+        if self.request_fix:
+            self.request_fix=False
+            if underway and g and g.diag.get("registered") and self.recovery is None:
+                return self.begin_recovery(r,g,diag,"TASK_RELOCALIZE")
         if underway and g and g.diag.get("registered"):
             cause=self.advance_odometry(r,g,diag)
             if cause:
@@ -1153,7 +1265,26 @@ class Station(Search):
                 pose=self.cart_fix.update(stamp,epoch,odom,g.twist,None if late_query else self.pair[1],pose,
                                           jpeg=self.pair[0],excluded=self.excluded,peer_stamp=peer_stamp)
                 if point is not None and pose is not None:
+                    from as2_agent.inspection.semantic85 import in_room
+                    point.inside=bool(len(point.room) and self.cart_fix.reference is not None
+                                      and in_room(self.cart_fix.reference[4],pose))
+                    if point.inside:
+                        if self.exit_template is None or self.label=="MEETING-C":
+                            self.record_pose(pose,now)
+                            return self.stop_exit(diag,"EXIT_UNVERIFIED")
+                        try:
+                            room=self.meeting=MeetingExit(self.exit_template)
+                        except ValueError:
+                            self.record_pose(pose,now)
+                            return self.stop_exit(diag,"EXIT_UNVERIFIED")
+                        self.door_view=room.door
+                        exterior_goal=room.entry_plan[0].tolist()
+                        self.exit_log=dict(status="STAGING",start=list(pose))
+                        print("已定位在会议室内，先到门内侧复核出口。",flush=True)
                     point.bind(pose,odom,epoch,stamp,exterior_goal,state_t=g.diag.get("state_t"))
+                    if room and not room.exiting and not room.index and room.entry_plan is not None:
+                        room.sill_start=bool(self.door_view and sill_view(self.door_view,pose))
+                        room.sill_since=now if room.sill_start else None
                     if self.first_fix is None:
                         if self.previous_floor85:
                             self.previous_floor85=dict(self.previous_floor85,start_odom=odom.tolist())
@@ -1183,6 +1314,8 @@ class Station(Search):
             elif self.first_fix is None:
                 metres=math.dist(pose[:2],exterior_goal[:2])
                 target="固定返回点" if self.label=="HOME" else ZONE_NAMES[self.label[:-2]]+"拍照点"
+                if room and room.exiting:
+                    target="门内复核点"
                 print(f"已定位，距{target}直线约 {metres:.2f} 米。",flush=True)
         if (pose is None and self.operation in ("teach","teach-turn","locate") and
                 self.station_fix and self.station_fix[0]==g.diag.get("scan_ns")):
@@ -1218,7 +1351,8 @@ class Station(Search):
         door=self.door_view
         if underway and point.registration.relocate:
             return self.begin_recovery(r,g,diag,point.registration.relocate)
-        if (underway and self.cart_fix.index is not None
+        if (underway and not (room and room.exiting and (room.index or room.anchor))
+                and self.cart_fix.index is not None
                 and self.cart_fix.reference is not None and not self.samples
                 and np.isfinite(g.twist).all() and np.linalg.norm(g.twist[:2])<=self.route80.local.vmax+.05):
             reference=self.route if self.route is not None else self.turn_recovery
@@ -1232,7 +1366,7 @@ class Station(Search):
                 from as2_agent.inspection.semantic85 import in_room
                 check=diag["alignment85"]
                 scene=check.get("scene",{}).get("reason")=="MATCH"
-                if (in_room(self.cart_fix.reference[4],fit) or self.cart_fix.start_issue(fit)
+                if (in_room(self.cart_fix.reference[4],fit)!=point.inside or self.cart_fix.start_issue(fit)
                         or (self.cart_fix.reference[2] is not None and not self.cart_fix.clear_pose(fit))):
                     check["status"]="INVALID_FOOTPRINT"
                     fit=None
@@ -1255,6 +1389,7 @@ class Station(Search):
                 point.bind(fit,g.diag["odom30"],epoch,stamp,exterior_goal,state_t=g.diag.get("state_t"))
                 if door:
                     self.reset_door_view()
+                    room=self.meeting
                     door=self.door_view
                 self.route80.reset_leg()
                 print("沿途雷达校正",diag["alignment85"]["delta_m"],"米，朝向变化",
@@ -1275,12 +1410,40 @@ class Station(Search):
         if self.operation!="visit" or self.goal_pose is None:
             self.outcome="NO_STATION"
             return None
+        if point is not None and self.replan_limited_reverse(r,s,pose,diag):
+            return None
         goal=exterior_goal
         translating=point is not None and self.turn_recovery.active is not None
+        exiting=bool(room and room.exiting)
+        if exiting:
+            diag["exit85"]=room.station
+            from as2_agent.inspection.semantic85 import in_room
+            depth=float((pose[:2]-door.mid)@door.out)
+            if not room.index and not in_room(room.data,pose):
+                return self.stop_exit(diag,"EXIT_UNVERIFIED")
+            if room.index:
+                if not 0<stamp-room.last_clear_ns<=500_000_000:
+                    return self.stop_exit(diag,"EXIT_UNVERIFIED")
+                room.last_clear_ns=stamp
+            if room.index and depth<=-.50 and not in_room(room.data,pose):
+                if not self.wait_still(g,diag,"EXIT_SETTLE"):
+                    return None
+                self.exit_log.update(status="CLEARED",end=list(pose),door=room.result())
+                point.inside=False
+                point.portal=None
+                self.meeting=self.door_view=None
+                self.set_destination(self.goal_pose)
+                print("已出门，恢复原目标导航。",flush=True)
+                return self.hold(diag,"STATION_REPLAN")
         if room and room.index:
             diag["room85"]=room.station
             obstructed=room.obstructed(door,s,pose,diag,g.diag)
-            if (room.index==1 and (exterior_view(door,pose) or
+            if (exiting and depth>=.45 and stamp-room.saved[-1][-1]>1_500_000_000
+                    and np.linalg.norm(g.twist)<.04):
+                return self.stop_exit(diag,"EXIT_UNVERIFIED")
+            if exiting and (obstructed or point.portal is None):
+                return self.stop_exit(diag,"EXIT_BLOCKED")
+            if (not exiting and room.index==1 and (exterior_view(door,pose) or
                                    ((room.rolling_entry or room.realign) and (pose[:2]-door.mid)@door.out>=.55))
                     and (obstructed or (stamp-room.saved[-1][-1]>1_500_000_000
                                          and np.linalg.norm(g.twist)<.04))):
@@ -1297,7 +1460,7 @@ class Station(Search):
                 self.settled=0
                 self.samples.clear()
                 return self.hold(diag,"DOORWAY_BLOCKED")
-            goal=room.data["stations"][room.station]
+            goal=room.forward["end"] if exiting else room.data["stations"][room.station]
             door=None
         if door is not None:
             # Observe only the measured scene, before the synthetic closed
@@ -1305,6 +1468,7 @@ class Station(Search):
             # Entering the old photo radius often precedes the first view of
             # both jambs. Keep observing while turning, up to a verified lock.
             if ((self.entry_m is None or (room and not room.anchor and not self.samples))
+                    and not (room and room.withdrawing)
                     and not point.registration.ambiguous
                     and not translating and self.route80.local.back is None
                     and self.route80.side.anchor is None and getattr(self.route,"departure",None) is None
@@ -1344,7 +1508,24 @@ class Station(Search):
                 diag["door85"]=dict(door.lock,goal=goal.tolist())
         if room and not room.index and room.entry_plan is not None:
             diag["entry85"]=room.measure(door,s,pose)
-            indoor=self.crossing_in_motion(r,g,pose,diag,s)
+            # The sealed exterior A* boundary may intersect a body already
+            # straddling the sill. Collect the usual evidence before routing.
+            if room.sill_start and not room.withdrawing:
+                if not sill_view(door,pose):
+                    room.sill_start=False
+                    self.samples.clear()
+                    self.settled=0
+                elif not (door.lock and (room.anchor or {}).get("accepted")):
+                    if now-room.sill_since<SILL_OBSERVE_S:
+                        return self.hold(diag,"WAIT_DOOR_ANCHOR")
+                    if (self.turn_recovery.fixed is None or not room.can_withdraw(door,pose)
+                            or point.portal is not None or point.registration.ambiguous):
+                        self.outcome="DOOR_UNVERIFIED"
+                        return self.hold(diag,self.outcome)
+                    room.withdrawing=True
+                    self.invalidate()
+                    print("起点位于门槛，门框证据不足，复核向门外退让的空间。",flush=True)
+            indoor=None if exiting or room.sill_start else self.crossing_in_motion(r,g,pose,diag,s)
             if indoor is not None:
                 goal=indoor
                 door=None
@@ -1366,7 +1547,9 @@ class Station(Search):
             if room.realign:
                 aim=room.centre_heading(door,pose) if room.aim_yaw is None else room.aim_yaw
                 angle=wrap(aim-pose[2])
-                heading_limit=math.radians(2.)
+                # A new swept ray through a narrow gap can still collide
+                # two degrees short. Keep the wider tolerance for centring.
+                heading_limit=math.radians(1. if room.aim_yaw is not None else 2.)
                 diag["door85"]["retry_yaw"]=aim
             diag["door85"]["view_limit_deg"]=math.degrees(heading_limit)
             diag["door85"]["normal_deg"]=round(math.degrees(goal[2]),2)
@@ -1374,12 +1557,22 @@ class Station(Search):
         # After entry, steer to the saved camera heading, not the bearing
         # of a nearby waypoint that can move behind us during the turn.
         at_station=distance<=arrival_radius(self.label,self.entry_m,atlas=point is not None)
-        if room and room.anchor:
+        withdrawing=bool(room and room.withdrawing)
+        if withdrawing:
+            # Passing into the photo radius cannot reset the active retreat
+            # anchor. Reassess arrival on a fresh scan after the leg ends.
+            at_station=False
+        elif exiting:
+            # HOME's arrival radius cannot complete a leg at the door.
+            at_station=not room.index and (approach_area(door,pose) if room.realign else exterior_view(door,pose))
+            if not room.index and not exterior:
+                heading_limit=EXTERIOR_VIEW_RAD
+        elif room and room.anchor:
             if room.index:
                 from as2_agent.inspection.semantic85 import in_room
                 at_station=at_station and in_room(room.data,pose)
             else:
-                at_station=(approach_area(door,pose) if room.realign else exterior_view(door,pose))
+                at_station=room.sill_start or (approach_area(door,pose) if room.realign else exterior_view(door,pose))
         if (at_station and door and door.lock and self.entry_m is None
                 and not (room and room.anchor and abs(angle)<=heading_limit)
                 and self.phase not in ("ROUTE_FINAL_SWEEP","ROUTE_GOAL_HOLD","ROUTE_BLOCKED")
@@ -1392,6 +1585,7 @@ class Station(Search):
             if assess(preview,yaw_path(preview,angle))!="CLEAR":
                 at_station=False
                 diag["door85"]["phase"]="APPROACH_CENTRE"
+        home_steps=None
         if self.label in ("CART-C","HOME") or point is not None:
             entry_key={"HOME":"home_entry_m","CART-C":"cart_entry_m"}.get(self.label,"station_entry_m")
             if at_station and self.entry_m is None:
@@ -1403,7 +1597,17 @@ class Station(Search):
                 # Stop and confirm displacement before switching back to navigation.
                 if not self.wait_still(g,diag,"STATION_DRIFT"):
                     return None
-                self.entry_m=diag[entry_key]=None
+                if (self.label=="HOME" and not room and point is not None
+                        and distance<=HOME_ADJUST_RADIUS_M and not point.registration.relocate):
+                    # Keep the same odometry goal. Under ambiguous registration
+                    # floor_fix85 forbids using atlas ground for a reverse.
+                    home_steps=self.turn_recovery.home_steps(np.asarray(g.diag["odom30"]),point.destination) or None
+                    diag["home_adjust85"]=dict(choices=home_steps or [],held=bool(point.registration.ambiguous),
+                                               retried=self.home_retried)
+                    if not home_steps and not self.retry_home_approach(diag):
+                        return None
+                else:
+                    self.entry_m=diag[entry_key]=None
         # Keep the 15 degree capture tolerance. A turn already in progress
         # should finish nearer the normal if the rest of its arc is clear.
         finishing=(exterior and not room.realign and self.phase=="STATION_FACE"
@@ -1425,12 +1629,26 @@ class Station(Search):
         if point is not None:
             # A historical wall can be merged only if its atlas layer will
             # also be present for the swept turn or the ordinary route.
-            overlay_ready = (self.turn_recovery.fixed is not None if at_station or translating else
+            overlay_ready = (self.turn_recovery.fixed is not None if at_station or translating or withdrawing or home_steps else
                              not self.bypass and getattr(self.route,"fixed",None) is not None
                              and self.route.departure is None)
             if self.wall_map is not None and overlay_ready:
                 s=self.wall_map.reconcile(s,pose,diag)
-            s=point.planning_scene(s,odom)
+            if withdrawing:
+                # Only this outward translation can overlap the virtual seal.
+                # Preserve every measured square and both jambs. Never open
+                # the execution portal or use this copy for other actions.
+                if (point.portal is not None or point.registration.ambiguous or s.reverse_hold63
+                        or (self.wall_map is not None and not self.floor_fix85(r,g))
+                        or not (approach_view(door,pose) or sill_view(door,pose))):
+                    self.invalidate()
+                    self.outcome="DOOR_UNVERIFIED"
+                    return self.hold(diag,self.outcome)
+                retreat=copy(point)
+                retreat.set_portal(room.data["zones"]["MEETING"]["door"])
+                s=retreat.planning_scene(s,odom)
+            else:
+                s=point.planning_scene(s,odom)
         scene=self.motion_scene=self.obstacles.bind(r,g,s)
         if scene is None:
             if point is not None and self.turn_recovery.active:
@@ -1445,48 +1663,60 @@ class Station(Search):
             if atlas is not None:
                 scene.rear_floor85=partial(atlas_rear,measured,atlas,pose.copy(),odom.copy(),
                                            r["stamp_ns"],self.revision,self.previous_floor85,epoch=epoch)
-        if at_station or translating:
+        if withdrawing:
+            return self.withdraw_sill(r,g,s,scene,pose,odom,diag)
+        if at_station or translating or home_steps:
             bound=scene
             if not translating:
                 self.invalidate()
                 if point is not None and self.turn_recovery.fixed is not None:
                     # The first turn and all post-recovery turns use both maps.
                     scene=self.motion_scene=project_fixed(bound,pose,self.turn_recovery.fixed)
-            if point is not None and not translating and not adjust:
+            if point is not None and not translating and not adjust and not home_steps:
                 from as2_agent.navigation.nav50 import station_turn
                 angle=station_turn(scene,angle,diag,g.twist[2])
             arc=yaw_path(scene,angle)
-            if translating or adjust or assess(scene,arc)!="CLEAR":
+            if translating or adjust or home_steps or assess(scene,arc)!="CLEAR":
                 if finishing and not translating:
                     return self.capture(r,g,pose,diag,measured)
                 if point is None:
                     return self.hold(diag,"TURN_BLOCKED")
                 action=self.turn_recovery.step(self.route80,r,g,s,bound,pose,odom,diag,point,
-                                               self.obstacles,arrival_radius(self.label,self.entry_m,atlas=True),
-                                               allow_exit=self.label!="HOME",
+                                               self.obstacles,arrival_radius("MEETING-C" if exiting else self.label,
+                                                                             self.entry_m,atlas=True),
+                                               allow_exit=exiting or self.label!="HOME",
                                                aim=point.to_odom(door.centre) if door and door.lock
                                                and not adjust and (not exterior or room.realign) else None,
-                                               entry_modes=adjust)
+                                               entry_modes=adjust,
+                                               home_steps=home_steps,
+                                               entry_distances=room.side_distances if adjust else None)
                 # A brake or a temporary interruption is not an exhausted
                 # recovery. Do not end the approach while a step is available.
                 detail=diag.get("turn_recovery85",{})
+                if home_steps and not action and not self.turn_recovery.active and not detail.get("waiting"):
+                    # The short move could not be verified. Permit one route
+                    # retry, never an unbounded cycle of turning back to centre.
+                    if self.retry_home_approach(diag):
+                        self.hold(diag,"STATION_REPLAN")
+                    return None
                 if (at_station and not translating and not adjust and not action
                         and self.turn_recovery.active is None and not detail.get("waiting")
                         and diag.get("phase")=="TURN_BLOCKED"
                         and {"LEFT","RIGHT","BACKUP"}<=detail.get("checks",{}).keys()
-                        and blocked_view(self.label,angle)):
+                        and not exiting and blocked_view(self.label,angle)):
                     self.blocked_photo=True
                     return self.capture(r,g,pose,diag,measured)
                 if adjust:
                     mode=detail.get("direction")
                     diag["entry_adjust85"]=list(adjust)
-                    if mode in adjust:
+                    if mode in adjust and (mode=="BACKUP" or detail.get("side63",{}).get("result")=="REACHED"):
                         room.aim_yaw=adjust[mode]
                     if not self.turn_recovery.active and not detail.get("waiting"):
                         # Reobserve the achieved pose even when side/rear
                         # support was revoked or no candidate could start.
                         room.retries[-1]["adjustment"]=detail.copy()
                         room.adjustments={}
+                        room.side_distances={}
                         diag["phase"]="STATION_REPLAN"
                 self.phase=diag["phase"]
                 if action:
@@ -1509,6 +1739,9 @@ class Station(Search):
                         options["excluded"]=tuple(sorted(point.failed_departures))
                     if room and room.index:
                         self.future=self.pool.submit(room.route,pose,goal,self.turn_recovery.fixed)
+                    elif exiting:
+                        self.future=self.pool.submit(room.plan_approach,self.planner,pose,goal,
+                                                     self.turn_recovery.fixed,**options)
                     elif room and room.entry_plan is not None:
                         self.future=self.pool.submit(room.plan_approach,self.planner,pose,goal,**options)
                     else:
@@ -1554,22 +1787,64 @@ class Station(Search):
                         point.avoid_endpoint(self.route,np.asarray(pose),odom,scene)
                     elif self.route80.local.back is None and self.route80.local.turn_start is None:
                         point.preview_bend(scene,odom,self.route80.local.prev)
+                # An approach guide can exist metres before the doorway.
+                # Protect the actual entry manoeuvre and other dedicated legs.
+                local=self.route80.local
+                available=(departure is None
+                        and not self.turn_recovery.active and local.back is None
+                        and local.turn_start is None and local.door_turn is None
+                        and local.passage.narrow is None and local.passage.world is None
+                        and getattr(scene,"marked_entry85",None) is None)
+                # The portal remains bound throughout indoor photography.
+                # Protect the crossing, then reuse ordinary station recovery.
+                if room is None:
+                    free_area=point.portal is None and not (door and (door.lock or approach_area(door,pose)))
+                else:
+                    free_area=(self.door_view is not None and bool(room.index)==(point.portal is not None)
+                               and not (room.index and (point.registration.ambiguous or point.registration.relocate))
+                               and room.recovery_space(self.door_view,pose,scene))
+                if not free_area:
+                    scene.protected_door85=True
+                travel=available and free_area
                 if self.advice is not None:
-                    # Only ordinary travel between stations can accept a
-                    # detour. Never override a door, departure or active leg.
-                    local=self.route80.local
-                    if (departure is None and via is None and self.floor_fix85(r,g)
-                            and not (door and door.lock) and not (room and room.index)
-                            and not self.turn_recovery.active and local.back is None
-                            and self.route80.side.anchor is None and local.turn_start is None
-                            and local.passage.narrow is None and local.passage.world is None
-                            and local.door_turn is None and point.range_m>.85
-                            and getattr(scene,"marked_entry85",None) is None
-                            and (self.advice.active is not None or np.linalg.norm(g.twist)<=.04)):
-                        self.advice.guide(point,scene,odom,now,epoch,diag,
-                                          pose=pose,pair=self.pair,stamp=r["stamp_ns"])
-                    else:
+                    lane=None
+                    if (available and room and room.index==1 and not exiting and room.state=="OPEN"
+                            and ("reverse_limit85" in diag or self.advice.active is not None)
+                            and point.portal is not None and room.forward
+                            and (room.forward.get("opening_m") or 0.)>PASSAGE
+                            and diag.get("threshold85",{}).get("forward_clear")):
+                        end=room.forward["end"]
+                        lane=(point.to_odom(end[:2]),odom[2]+wrap(end[2]-pose[2]),room.forward["opening_m"])
+                    if self.advice.active is not None and self.advice.stepping:
+                        if not free_area or not self.advice.step_valid(scene,odom,epoch):
+                            self.invalidate()
+                            return self.hold(diag,"STATION_REPLAN")
+                    elif not travel and lane is None:
+                        diag["advice_gate85"]="MANEUVER" if not available else "PROTECTED_AREA"
                         self.advice.reset()
+                    elif self.route80.side.anchor is not None or self.route80.rescan.anchor is not None:
+                        diag["advice_gate85"]="LOCAL_RECOVERY"
+                        self.advice.reset()
+                    elif not self.floor_fix85(r,g):
+                        diag["advice_gate85"]="NO_FLOOR_FIX"
+                        self.advice.reset()
+                    elif self.advice.active is None and not np.linalg.norm(g.twist)<=.04:
+                        diag["advice_gate85"]="WAIT_STILL"
+                        self.advice.reset()
+                    else:
+                        from as2_agent.inspection.recovery_advice85 import verified_steps
+                        def steps(keys):
+                            return verified_steps(self.route80,r,g,s,scene,odom,point,self.obstacles,keys)
+                        self.advice.guide(point,scene,odom,now,epoch,diag,pose=pose,pair=self.pair,
+                                          stamp=r["stamp_ns"],lane=lane,steps=steps if travel else None)
+                        if "recovery_step85" in diag:
+                            # One initial direction only. The local controller
+                            # anchors the leg and rechecks every subsequent scan.
+                            scene.departure85=diag["recovery_step85"]
+                            travel=False
+                    # A pending model reply must not delay a new local exit.
+                    # Starting that leg cancels the request on the next scan.
+                    travel=travel and self.advice.active is None
                 r["mission78"].update(confirmed=True,range_m=point.range_m,
                                       target_odom_m=point.target.tolist(),
                                       dock_odom_m=point.destination.tolist(),epoch=epoch)
@@ -1582,7 +1857,9 @@ class Station(Search):
                                 global_clearance_m=round(float(self.route.route_clearance.min()),3),
                                 avoided_approaches=list(point.failed_approaches))
                 r["nav50"]["station_route85"]=point.remaining
-                if room and self.route80.local.back is None and self.route80.side.anchor is None:
+                if (room and "recovery_step85" not in diag and local.turn_start is None
+                        and self.route80.rescan.anchor is None
+                        and local.back is None and self.route80.side.anchor is None):
                     turn=room.exit_turn(self.door_view,pose,blocked=self.phase=="ROUTE_WAIT_COLLISION")
                     if turn is not None:
                         arc=yaw_path(scene,turn)
@@ -1590,10 +1867,23 @@ class Station(Search):
                             self.route80.reset_leg()
                             diag["exit_turn85"]=turn
                             return self.station_pivot(r,diag,turn,arc)
-                action=self.route80.approach(r,g,s,odom,diag,point,self.obstacles,scene=scene)
+                action=self.route80.approach(r,g,s,odom,diag,point,self.obstacles,scene=scene,travel=travel)
                 self.phase=diag["phase"]
+                nav=r["nav50"]
+                if self.advice is not None:
+                    self.advice.record_step(nav,odom,now)
+                attempt=nav.get("attempt60") or {}
+                if attempt or "side63" in nav or self.phase in ("ROUTE_NO_ROUTE","ROUTE_OVERLAP"):
+                    side=nav.get("side63") or {}
+                    rear=r.get("rear58") or {}
+                    status=(side.get("reason") or ("CHECKED" if "checks" in side else
+                            "DOOR_CROSSING" if not free_area else "MANEUVER" if not available else
+                            "ADVICE" if not travel else "DISABLED" if not r.get("side63") else "NOT_READY"))
+                    diag["local_recovery85"]=dict(side=status,checks=side.get("checks",{}),
+                          rear=rear.get("reason") or attempt.get("phase"),
+                          rear_atlas=(rear.get("atlas85") or {}).get("reason"),
+                          advice=(diag.get("advice85") or {}).get("status"))
                 if departure is not None:
-                    nav=r["nav50"]
                     advance=nav.get("advance85",{})
                     diag["departure85"]=dict(direction=departure.mode,alternatives=self.route.alternatives)
                     blocked=(nav["mode"] in ("START_BLOCKED","START_OVERLAP","BACKUP_BLOCKED")
@@ -1611,7 +1901,7 @@ class Station(Search):
                 if action and action[0]=="BACKUP" and departure is None:
                     point.begin_retreat(s,pose,r["nav50"].get("leg_seq"))
                 if (r["nav50"].get("completed_leg67") is not None
-                        or r["nav50"]["mode"] in ("SIDE_REPLAN","REPLAN_AFTER_ADVANCE")):
+                        or r["nav50"]["mode"] in ("SIDE_REPLAN","REPLAN_AFTER_ADVANCE","REPLAN_AFTER_RESCAN")):
                     if r["nav50"].get("completed_leg67") is not None:
                         point.remember_retreat(self.route,pose,scene=s,now=now,
                                                leg=r["nav50"]["completed_leg67"])
@@ -1646,12 +1936,47 @@ class Station(Search):
                 self.outcome="NO_ROUTE"
         return action
 
+    def review_stall(self,r,p,reason):
+        advice=self.advice
+        stall=getattr(advice,"stall",None)
+        if stall is None:
+            return
+        point=self.point_visit
+        if (self.outcome or self.recovery or point is None or point.origin is None
+                or p.get("valid") or advice.pending or advice.active or self.samples):
+            stall.reset()
+            return
+        diag=r["seek57"]
+        # Preserve the doorway, exit and maneuver state machines. No change
+        # of station, registration or route is offered during these phases.
+        local=self.route80.local
+        outside=(point.portal is None and not getattr(point,"inside",False)
+                 and not self.turn_recovery.active and local.back is None
+                 and local.turn_start is None and local.door_turn is None
+                 and local.passage.narrow is None and local.passage.world is None
+                 and getattr(self.motion_scene,"marked_entry85",None) is None
+                 and not (point.registration.ambiguous or point.registration.relocate)
+                 and self.route80.side.anchor is None and self.route80.rescan.anchor is None
+                 and not (self.meeting and (self.meeting.exiting or self.meeting.index))
+                 and not (self.door_view and (self.door_view.lock or
+                          (self.last_pose is not None and approach_area(self.door_view,self.last_pose))))
+                 and diag.get("advice_gate85") not in ("MANEUVER","PROTECTED_AREA","LOCAL_RECOVERY"))
+        choice=stall.update(r["t_s"],reason,(r.get("path") or {}).get("twist"),
+                            point.epoch,self.last_pose,diag,outside=outside)
+        if choice in ("STOP","DEFER"):
+            self.outcome="TASK_STOP" if choice=="STOP" else "DEFERRED"
+        elif choice=="REPLAN":
+            self.invalidate(keep_departures=True)
+        elif choice=="RELOCALIZE":
+            self.request_fix=True
+
     def constrain(self,r,p):
         phase=r.get("seek57",{}).get("phase","NO_MAP")
         if self.advice is not None:
             reason=phase if phase!="APPROACH" else p.get("why")
             self.advice.observe(r["t_s"],reason,(r.get("rear58") or {}).get("reason"),
-                                (r.get("path") or {}).get("twist"))
+                                (r.get("path") or {}).get("twist"),diag=r.get("seek57"))
+            self.review_stall(r,p,reason)
         if (self.meeting and self.meeting.realign and self.turn_recovery.active
                 and not p["valid"] and p.get("why") in ("TRAJECTORY_BLOCKED","PATH_BLOCKED")):
             # A rejected escape is no longer executing. Reassess the pivot
@@ -1690,6 +2015,8 @@ class Station(Search):
         return dict(kind=self.kind,station=self.label,operation=self.operation,revision=self.revision,
                     advice85=self.advice.events if self.advice is not None else [],
                     advice_skill=getattr(self.advice,"skill_digest",None),
+                    advice_usage85=self.advice.audit() if self.advice is not None else None,
+                    task_decisions85=self.advice.stall.events if getattr(self.advice,"stall",None) else [],
                     obstacle_source="LIDAR" if self.operation=="visit" else None,
                     outcome=self.outcome or "INCOMPLETE",pose=self.observed_pose,
                     cart99=(dict(reason=self.cart_fix.reason,fixes=self.cart_fix.fixes,
@@ -1701,11 +2028,12 @@ class Station(Search):
                                  relative_fixes=self.cart_fix.relative_fixes,
                                  recovery_expired=self.cart_fix.expired,
                                  reviews=self.cart_fix.history) if self.cart_fix else None),
-                    first_fix_s=self.first_fix,recovery85=self.recovery_log,
+                    first_fix_s=self.first_fix,recovery85=self.recovery_log,reverse_limits85=self.reverse_limits,
                     route=self.history,phase=self.phase,samples=len(self.samples),teach_view=self.teach_view,
                     blocked_view85=self.blocked_photo,
                     alignment85=self.point_visit.registration.stats.copy() if self.point_visit else None,
-                    corrections85=self.corrections,room85=self.meeting.result() if self.meeting else None,
+                    corrections85=self.corrections,exit85=self.exit_log,
+                    room85=self.meeting.result() if self.meeting and not self.meeting.exiting else None,
                     station_entry_m=self.entry_m,door85=self.door_view.lock if self.door_view else None,
                     cart_entry_m=self.entry_m if self.label=="CART-C" else None,
                     home_entry_m=self.entry_m if self.label=="HOME" else None,

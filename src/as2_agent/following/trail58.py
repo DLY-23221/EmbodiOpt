@@ -328,6 +328,17 @@ class Trail:
             layers.append(("ATLAS", fixed @ rot(s.yaw + angle)))
         for source, xy in layers:
             hit = (xy[:, 0] >= -0.75) & (xy[:, 0] <= -0.35) & (abs(xy[:, 1]) <= 0.29)
+            if (source=="ATLAS" and hit.any() and (r.get("mission78") or {}).get("kind")=="station"
+                    and audit["required_m"] < REVERSE_PROBE):
+                # The short leg has a shorter speed-limited stopping strip.
+                # Keep the entire proved strip for the leg, including the
+                # outer ground cell and any rotated atlas square touching it.
+                # Live/rolling vetoes and the independent sweep stay intact.
+                tail=(tail_extent58(audit["required_m"])+.5)*D
+                edge=tail+D/np.sqrt(2)
+                beyond=hit & (-xy[:,0]>edge+1.e-9)
+                audit.update(atlas_tail_m85=round(tail,4),atlas_outside85=int(beyond.sum()))
+                hit &= ~beyond
             if hit.any():
                 audit.update(blocked_by=source, hit_xy=xy[hit][0].round(4).tolist())
                 return reject("MAP_OCCUPIED")

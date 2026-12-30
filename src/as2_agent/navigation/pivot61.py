@@ -56,6 +56,76 @@ def check(s, delta, g):
     return "CLEAR"
 
 
+class OverlapRescan:
+    """A single stationary look towards the route after a rounded start veto."""
+    extent = .24
+
+    def __init__(self):
+        self.anchor = self.used = None
+
+    def consider(self, r, live, scene, pose, binding, target, plan, enabled):
+        from as2_agent.navigation.recovery57 import assess, yaw_path
+
+        active = self.anchor is not None
+        audit = plan["overlap85"] = {}
+
+        def stop(reason):
+            audit["reason"] = reason
+            if active:
+                self.anchor = None
+                plan.update(mode="REPLAN_AFTER_RESCAN", cmd=[0.,0.,0.])
+
+        scan = r["path"]
+        stamp = scan.get("scan_ns")
+        gap = r.get("gap_ms")
+        if (not enabled or not scan.get("registered") or scan["map47"].get("reset")
+                or not stamp or stamp != r["stamp_ns"] or gap is None or not 0 <= gap <= 50
+                or not np.isfinite(pose).all() or not np.isfinite(target).all()
+                or getattr(scene,"protected_door85",False) or getattr(scene,"marked_entry85",None) is not None
+                or getattr(scene,"departure85",None)):
+            return stop("NOT_READY")
+        twist = np.asarray(scan.get("twist"),float)
+        if (twist.shape != (3,) or not np.isfinite(twist).all()
+                or np.linalg.norm(twist[:2]) > .04 or abs(twist[2]) > .30):
+            return stop("SETTLE")
+        bearing = math.atan2(*scene.relative(target)[::-1])
+        now = r["t_s"]
+        if active:
+            key, origin, sign, started, previous = self.anchor
+            if (key != binding or stamp <= previous or not 0 < now-started <= 3.
+                    or np.linalg.norm(pose[:2]-origin[:2]) > .04):
+                return stop("STALE_OR_DRIFT")
+            progress = sign*wrap(pose[2]-origin[2])
+            audit["turned_rad"] = round(progress,4)
+            if progress >= self.extent-.02:
+                return stop("REPLAN")
+            if progress < -.03 or sign*bearing <= 0 or sign*twist[2] < -.04:
+                return stop("DIRECTION_CHANGED")
+        else:
+            if self.used and self.used[0]==binding and np.linalg.norm(pose[:2]-self.used[1])<=.20:
+                return stop("ALREADY_TRIED")
+            if np.linalg.norm(twist) > .04 or abs(bearing) < self.extent:
+                return stop("NO_USEFUL_TURN")
+            origin,sign,started,progress = pose.copy(),math.copysign(1.,bearing),now,0.
+        rear = (r.get("strips57") or {}).get("rear") or {}
+        grid = getattr(live,"live_grid62",{})
+        if (rear.get("raw_ok58") is not True or rear.get("stamp58") != stamp
+                or any(name not in grid for name in ("occ","weak","drops"))):
+            return stop("REAR_SCAN")
+        # The search mask snaps both centre and yaw. Check the actual pivot
+        # against the original atlas layers and independently against live cells.
+        delta = sign*max(.18*.55, self.extent-progress)
+        reason = assess(scene,yaw_path(scene,delta))
+        if reason == "CLEAR":
+            reason = check(live,delta,grid)
+        if reason != "CLEAR":
+            return stop(reason)
+        self.anchor = binding,origin,sign,started,stamp
+        self.used = binding,origin[:2].copy()
+        audit.update(reason="RESCAN",direction="LEFT" if sign>0 else "RIGHT",limit_rad=self.extent)
+        plan.update(mode="PIVOT",cmd=[0.,0.,sign*.18],route=[[0.,0.],[0.,0.]])
+
+
 class Reorient:
     def __init__(self):
         self.anchor = None

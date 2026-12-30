@@ -124,7 +124,99 @@ class StructuralEdges(unittest.TestCase):
                 self.assertEqual(scene.occ[M+10,M],case!="through" or i<4,case)
 
 
+class StationRearExtent(unittest.TestCase):
+    def check(self,xy,*,rows=11,kind="station",obstacle=None):
+        from as2_agent.following.trail58 import Trail
+        from as2_agent.inspection.semantic85 import project_fixed
+        from as2_agent.navigation.recovery57 import linear_exit,straight
+        live=scene([])
+        live.live_grid62=dict(occ=[],weak=[],drops=[])
+        live.history63=dict(rear=[[x,y] for x in range(-rows,-7) for y in range(-5,6)],
+                            rear_brake63=[[-14,0]] if rows>=15 else [])
+        if obstacle=="rolling":
+            live.occ[M-14,M+3]=True
+            live.refresh70()
+        elif obstacle:
+            live.live_grid62[obstacle]=[[-14,3]]
+        s=project_fixed(live,np.zeros(3),np.array([xy]))
+        r=dict(task=1,seq=10,stamp_ns=123,back57=True,trail58=True,gap_ms=5,
+               mission78=dict(kind=kind),strips57=dict(rear=dict(raw_ok58=True,stamp58=123)),
+               path=dict(registered=True,map47=dict(epoch=1),scan_ns=123,
+                         odom30=[0.,0.,0.],evidence19=dict(clusters=[])))
+        ok=Trail().check(r,s,None)
+        self.audit=r["rear58"]
+        if ok:
+            s.rear=s.exit57=True
+            self.assertTrue(linear_exit(s,straight(s,-s.probe58),receding=True))
+        return ok
+
+    def test_short_retreat_excludes_only_atlas_cells_beyond_braking_strip(self):
+        self.assertTrue(self.check([-.7482,.2548]),self.audit)
+        self.assertAlmostEqual(self.audit["required_m"],.17)
+        self.assertAlmostEqual(self.audit["limit_m"],.15)
+        self.assertFalse(self.check([-.7482,.2548],rows=15))
+        self.assertEqual(self.audit["reason"],"MAP_OCCUPIED")
+        self.assertFalse(self.check([-.7482,.2548],kind="approach"))
+
+    def test_short_retreat_still_checks_cell_edges_and_live_rear(self):
+        for x in (-.57,-.62):
+            self.assertFalse(self.check([x,0.]))
+            self.assertEqual(self.audit["blocked_by"],"ATLAS")
+        for obstacle in ("rolling","occ","weak","drops"):
+            self.assertFalse(self.check([-.7482,.2548],obstacle=obstacle))
+        self.assertFalse(self.check([-.7482,.2548],rows=0))
+        self.assertEqual(self.audit["reason"],"NO_MAP_SUPPORT")
+
+
 class SweptCells(unittest.TestCase):
+    def test_station_nose_reprojection_preserves_original_edge_and_current_scan(self):
+        from as2_agent.navigation.grid50 import Map, Observations
+        from as2_agent.inspection.semantic85 import WallMap,project_fixed
+        from tests50 import case
+        from path6 import N
+        # HOME 449. A 45 cm scan square rounded into a rotated bin at
+        # (43.2, -0.2) cm. Its corner falsely protruded into the nose.
+        grid=Map()
+        empty=np.empty((0,2))
+        grid.update(np.array([.0017,-.00048,0.]),.9,empty,empty,empty)
+        pose=np.array([0.,0.,-.6157])
+        obs=Observations()
+        floor=np.ones((41,41),bool)
+        model=WallMap(np.zeros_like(floor),np.array([-20,-20]),floor=floor)
+        def read(seq,hit,protected=False):
+            row=case(seq,kind="EDGE")
+            row["path"]["odom30"]=pose.tolist()
+            ev=row["path"]["evidence19"]
+            ev["clusters"][0].update(decision="CONFIRMED" if hit else "PENDING",
+                                     count=10 if hit else 1,cells=[[9,0]],protect=protected)
+            ev["confirmed"]=[[9,0]] if hit else []
+            p,hits,raw,_,_=obs.update(row)
+            live=grid.update(p,seq*.1,hits,empty,raw,fringe62=np.zeros(len(hits),bool),
+                             source62=obs.source62,edge85=obs.edge85)
+            live.occupied63=np.zeros((N,N),bool)
+            live.occupied63[MID+9,MID]=hit
+            live.warning63=np.zeros_like(live.occupied63)
+            return live
+        def check(live,advance=0.):
+            line=np.array([[0.,0.,pose[2]],[*(advance*rot(pose[2])[:,0]),pose[2]]])
+            return sweep(project_fixed(model.reconcile(live,pose,{}),pose,empty),line)
+        for seq in (10,11):
+            live=read(seq,seq==10)
+            self.assertFalse(live.scan_sources63)
+            self.assertEqual(sweep(live,np.array([[0.,0.,pose[2]]])),"COLLISION")
+            self.assertEqual(check(live),"CLEAR")
+            self.assertEqual(check(live,.03),"COLLISION")
+            live.warning63[MID+8,MID]=True
+            self.assertEqual(check(live),"COLLISION")
+            live.warning63[:]=False
+            model.floor[:]=False
+            self.assertEqual(check(live),"COLLISION")
+            model.floor[:]=True
+            live.room_mask85=live.occ.copy()
+            self.assertEqual(check(live),"COLLISION")
+        self.assertEqual(check(read(12,True,protected=True)),"COLLISION")
+        self.assertEqual(check(read(13,True)),"COLLISION")
+
     def test_jamb_fringe_uses_original_square_only_with_complete_history_and_known_floor(self):
         from as2_agent.inspection.semantic85 import WallMap
         from path6 import N
@@ -219,6 +311,62 @@ class SweptCells(unittest.TestCase):
         v.refresh70()
         self.assertEqual(sweep(view(),arc),"COLLISION")
         self.assertIsNone(v.atlas85)
+
+    def test_reverse_braking_uses_verified_nonwall_source_cells(self):
+        from as2_agent.inspection.semantic85 import WallMap,project_fixed
+        from as2_agent.navigation.recovery57 import braking_exit
+        from follow17 import LIMIT
+        # Same projection as the doorway stop: only a corner of a 5 cm
+        # square intersects a 2 cm occupied source cell.
+        pose=np.array([0.,.02,0.])
+        walls=np.zeros((31,31),bool)
+        occupied=walls.copy()
+        occupied[15,20]=True
+        fine=np.zeros((100,100),np.int8)
+        fine[50,63]=100
+        def view():
+            model=WallMap(walls,np.array([-15,-15]),fine=fine,origin=np.array([-50,-50]),
+                          occupied=occupied)
+            self.assertFalse(model.walls.any())
+            live=scene([])
+            live.rear=live.exit57=True
+            return project_fixed(model.reconcile(live,pose,{}),pose,np.array([[0.,.25]]))
+        audit={}
+        self.assertTrue(braking_exit(view(),[-.02,.035,.088],LIMIT,audit=audit))
+        self.assertEqual(audit,{})
+        for hazard in (100,-1):
+            fine[50,61]=hazard
+            audit={}
+            self.assertFalse(braking_exit(view(),[-.02,.035,.088],LIMIT,audit=audit))
+            self.assertEqual(audit,dict(source="ATLAS",cell_m=.02))
+        fine[50,61]=0
+        fine[50,63]=0  # no corresponding hit in the source map
+        audit={}
+        self.assertFalse(braking_exit(view(),[-.02,.035,.088],LIMIT,audit=audit))
+        self.assertEqual(audit,dict(source="ATLAS",cell_m=.05))
+
+    def test_door_sweep_reaches_source_cells_beyond_normal_near_field(self):
+        from as2_agent.inspection.semantic85 import WallMap,project_fixed
+        from as2_agent.inspection.meeting85 import DoorRoute
+        from as2_agent.navigation.lattice50 import dense
+        # The 5 cm wall cell touches the route at x=1.40, but only its
+        # outermost two centimetres contain a measured obstacle.
+        pose=np.zeros(3)
+        walls=np.zeros((60,60),bool)
+        walls[38,14]=True
+        fine=np.zeros((160,160),np.int8)
+        fine[90,31]=100
+        fixed=np.array([[1.40,.20]])
+        path=dense(np.array([pose,[1.32,0.,0.]]))
+        route=DoorRoute(path,fixed,exit_index=1)
+        def view():
+            model=WallMap(walls,np.array([-10,-10]),fine=fine,origin=np.array([-20,-20]))
+            return model.reconcile(scene([]),pose,{})
+        self.assertEqual(sweep(project_fixed(view(),pose,fixed),path,half_width=.19),"COLLISION")
+        self.assertEqual(sweep(route.local_scene(view(),pose),path,half_width=.19),"CLEAR")
+        for value in (-1,100):
+            fine[90,29]=value
+            self.assertEqual(sweep(route.local_scene(view(),pose),path,half_width=.19),"COLLISION")
 
     def test_missing_or_unclassified_fixed_wall_keeps_full_extent(self):
         from as2_agent.inspection.semantic85 import WallMap,project_fixed
@@ -911,6 +1059,101 @@ class FaceStation(_VisitFixture, unittest.TestCase):
                 break
         self.assertEqual([k for k,_ in legs],['SIDESTEP','BACKUP'])
         self.assertEqual(self.m.outcome,'OBSERVED')
+
+    def drift_from_home(self,goal=(-.29,.015,.40),offset=(.12,0.)):
+        self.m.label="HOME"
+        self.point_mode(goal)
+        self.m.turn_recovery.fixed=np.empty((0,2))
+        h,feed=self.point_actuator()
+        def scan(row,world):
+            h.recovery_scan(row,world)
+            row["map17"].update(occ=[],weak=[],drops=[])
+        def step():
+            return feed(configure=scan)
+        for _ in range(22):
+            step()
+            if self.m.phase=="STATION_FACE":
+                break
+        self.assertLessEqual(self.m.entry_m,.30)
+        # Feed measured drift in small increments while the base turns.
+        for _ in range(10):
+            h.xy+=np.asarray(offset)/10
+            step()
+        self.assertEqual(self.m.phase,"STATION_DRIFT")
+        return h,step
+
+    def test_home_overshoot_uses_checked_reverse_without_turning_back(self):
+        h,step=self.drift_from_home()
+        legs=set()
+        for _ in range(70):
+            p=step()
+            if h.guard.last[0]<0:
+                proof=p["proof57"]
+                self.assertTrue(proof["trail58"])
+                self.assertLessEqual(proof["remaining"],.15)
+                legs.add(proof["leg_seq"])
+            self.assertLessEqual(h.yaw,.45)
+            if self.m.outcome:break
+        self.assertEqual(len(legs),1)
+        self.assertEqual(self.m.outcome,"RETURNED")
+        self.assertAlmostEqual(self.m.entry_m,np.hypot(.29,.015))
+        self.assertLessEqual(np.linalg.norm(h.xy-[-.29,.015]),.4)
+        self.m.planner.assert_not_called()
+
+    def test_home_overshoot_selects_verified_side_when_goal_is_lateral(self):
+        h,step=self.drift_from_home((0.,-.29,.40),(0.,.125))
+        moves=[]
+        for _ in range(65):
+            step()
+            if any(h.guard.last[:2]):
+                moves.append(tuple(h.guard.last[:2]))
+            if self.m.outcome:break
+        self.assertTrue(moves)
+        self.assertTrue(all(x==0 and y<0 for x,y in moves))
+        self.assertEqual(self.m.outcome,"RETURNED")
+        self.m.planner.assert_not_called()
+
+    def test_home_adjustment_must_not_back_over_atlas_obstacle(self):
+        h,step=self.drift_from_home()
+        self.m.turn_recovery.fixed=np.array([[-.42,0.]])
+        veto=[]
+        for _ in range(18):
+            step()
+            checks=h.row["seek57"].get("turn_recovery85",{}).get("checks",{})
+            if "BACKUP" in checks:veto.append(checks["BACKUP"])
+            self.assertGreaterEqual(h.guard.last[0],0.)
+            self.assertNotEqual(self.m.outcome,"RETURNED")
+        self.assertTrue(veto)
+        self.assertNotIn("CLEAR",veto)
+
+    def test_home_hold_odometry_keeps_goal_and_checks_local_trail(self):
+        h,step=self.drift_from_home()
+        point=self.m.point_visit
+        point.registration.ambiguous=True
+        goal=point.destination.copy()
+        reverse=[]
+        for _ in range(65):
+            packet=step()
+            if h.guard.last[0]<0:
+                proof=packet["proof57"]["trail58"]
+                reverse.append(proof["source"])
+                self.assertNotEqual(proof.get("floor_source85"),"ATLAS_RECENT")
+            np.testing.assert_array_equal(goal,point.destination)
+            if self.m.outcome:break
+        self.assertTrue(reverse)
+        self.assertEqual(self.m.outcome,"RETURNED")
+        self.m.planner.assert_not_called()
+
+    def test_home_no_second_u_turn_after_failed_reapproach(self):
+        h,step=self.drift_from_home()
+        self.m.home_retried=True
+        h.guard.reverse57=False
+        for _ in range(12):
+            step()
+            self.assertFalse(any(h.guard.last))
+            if self.m.outcome:break
+        self.assertEqual(self.m.outcome,"HOME_ADJUST_BLOCKED")
+        self.m.planner.assert_not_called()
 
     def test_missing_side_evidence_uses_one_checked_reverse_then_faces_home(self):
         self.m.label='HOME'

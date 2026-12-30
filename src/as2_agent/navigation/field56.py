@@ -37,6 +37,8 @@ def cue(r, s):
         return ("COMPUTE LATE", "当前帧计算超过有效期。任务保留，等待新计划。")
     if why == "STATE_STALE":
         return ("FEEDBACK LATE", "运动状态反馈超时，等待新反馈。")
+    if why == "STEP_LIMIT" and s.get("reverse_limit63"):
+        return ("BACKUP / LIMIT", "本段倒车已达执行上限，停稳后从当前位置重新规划。")
     if why == "NO_REVERSE_FEEDBACK":
         return ("BACKUP / CHECK MOTION", "退距不足或方向异常，本任务已暂停倒车。请核实实机方向和里程计。")
     brake = r.get("nav50", {}).get("brake63")
@@ -76,6 +78,9 @@ def cue(r, s):
                       else "侧移未通过")
                 return ("TURN_BLOCKED",side+"，"+rear.get(checks.get("BACKUP"),"后退未通过")+"。保留任务，S 结束。")
             hint={"LOCATING":"核对实验室底图","STATION_PLAN":"规划到站路线","STATION_ALIGN":"对齐下一段",
+                  "BACKUP_SETTLE":"本段倒车已结束，等待确认停稳",
+                  "RETREAT_BLOCKED":"倒车结束后仍未找到可执行的路线，已停止",
+                  "HOME_ADJUST_BLOCKED":"返回区调整受阻，已停止重复掉头",
                   "STATION_FACE":"调整观察方向","STATION_SETTLE":"等待停稳采样","BYPASS":"沿已检查路线前进",
                   "STATION_DRIFT":"等待停稳，核对是否已离开到站区",
                   "ROUTE_PREPARE_SIDE":"核对侧移空间","SIDESTEP":"正在侧移让出空间",

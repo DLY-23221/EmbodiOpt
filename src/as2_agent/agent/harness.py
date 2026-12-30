@@ -67,7 +67,7 @@ def evaluate(record, mode):
     for step in record["steps"]:
         r = step["result"]
         tool = step["action"]["tool"]
-        item = {k: r[k] for k in ("status", "outcome", "planned", "metres", "return_home", "pending",
+        item = {k: r[k] for k in ("status", "outcome", "planned", "metres", "return_home", "pending", "task_verdict",
                                   "mismatches", "sampled", "hit_frames", "returncode") if k in r}
         if "items" in r:
             item["items"] = {z: {k: row[k] for k in ("status", "count", "candidate_count", "people",
@@ -81,9 +81,12 @@ def evaluate(record, mode):
         if "error" in r or r.get("returncode"):
             state = "FAILED"
         elif tool == "inspect_lab":
-            if r.get("return_home") not in (None, "RETURNED") or r.get("status") == "PARTIAL":
+            missing=set(step["action"].get("zones",[]))-set(r.get("completed",[]))
+            if (r.get("return_home") not in (None, "RETURNED") or r.get("status") == "PARTIAL"
+                    or mode=="live" and (r.get("home_required") and r.get("return_home")!="RETURNED"
+                                        or "completed" in r and missing)):
                 state = "PARTIAL"
-            elif r.get("pending") or any(v.get("status") in ("UNKNOWN", "UNREACHED")
+            elif r.get("pending") or r.get("task_verdict")=="REVIEW" or any(v.get("status") in ("UNKNOWN", "UNREACHED")
                                          for v in r.get("items", {}).values()):
                 state = "REVIEW"
         elif tool == "return_home" and r.get("outcome") not in (None, "RETURNED"):
@@ -301,10 +304,12 @@ def main():
                                  help="授权本次向云端发送问题和对照统计，默认使用百炼 Qwen4-Max，可能产生费用")
             command.add_argument("--provider", choices=("qwen", "openai"), default="qwen",
                                  help="仅随 --cloud 生效，默认 qwen，不自动切换服务商")
-    command = sub.add_parser("skill", allow_abbrev=False, help="优化巡检绕行技能，默认只预览输入")
+    command = sub.add_parser("skill", allow_abbrev=False, help="优化绕行或座位复核技能，默认只预览输入")
     command.add_argument("zone", choices=ZONES)
     command.add_argument("--lab-atlas", type=Path)
     command.add_argument("--runs", type=Path)
+    command.add_argument("--vision", action="store_true", help="选择会议室座位人员复核技能")
+    command.add_argument("--cases", type=Path, help="本机视觉样本清单，仅与 --vision 一起使用")
     mode = command.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="查看当前生效的技能全文")
     mode.add_argument("--rollback", action="store_true", help="撤回本站最近一次发布")
@@ -330,7 +335,12 @@ def main():
                 reports = args.runs.parent / "reports/inspection"
             result = Memory(DATABASE).learn(args.runs, reports)
         elif args.action == "skill":
-            from as2_agent.agent.skill_evolution import command
+            if args.vision:
+                from as2_agent.agent.meeting_skill import command
+            else:
+                if args.cases:
+                    raise ValueError("--cases 只用于 --vision")
+                from as2_agent.agent.skill_evolution import command
             result = command(args, patrol_atlas(ROOT, args.lab_atlas), DATABASE)
         elif args.action == "evolve":
             atlas = patrol_atlas(ROOT, args.lab_atlas)

@@ -295,6 +295,9 @@ class SkillTests(unittest.TestCase):
             why = "TURN_BLOCKED" if i<3 else "TRAJECTORY_BLOCKED"
             m = dict(kind="station",operation="visit",station="MEETING-C",revision="a"*64,
                      outcome="OBSERVED",first_fix_s=3.,route=[[3.,i*1.,0.,0.]],room85={"state":"BLOCKED"})
+            m.update(advice_skill=fingerprint(self.base),
+                     advice_usage85=dict(events={"SECRET":1,"NO_VERIFIED_OPTION":2},
+                                         blocked_frames={"PROTECTED_AREA":2}))
             summary = dict(preview=False,mission78=m,plans={why:2})
             (folder/"summary.json").write_text(json.dumps(summary))
             stream = [dict(frame(j,why if j<3 else "APPROACH57"), private="SECRET") for j in (1,2,3)]
@@ -314,6 +317,8 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(examples[0]["steps"][0]["next"],"APPROACH57")
         self.assertEqual(examples[0]["steps"][0]["cause"],"TURN_BLOCKED")
         self.assertEqual(examples[0]["detours"],[])
+        self.assertEqual(examples[0]["recovery_audit"],dict(events={"NO_VERIFIED_OPTION":2},
+                                                           blocked_frames={"PROTECTED_AREA":2}))
         self.assertEqual(examples[0]["room"],"BLOCKED")
         for secret in ("SECRET", "TRAJECTORY_BLOCKED", "pose85", "edges", token, "%032x"%1, "stamp_ns"):
             self.assertNotIn(secret,json.dumps(info))
@@ -363,6 +368,12 @@ class SkillTests(unittest.TestCase):
         usage=memory.skill_usage(atlas,"MEETING",digest)
         self.assertEqual(usage,dict(loaded_visits=4,requests=4,selected=1,held=1,
                                   rejected_by_scan=1,feedback={"REACHED":1}))
+        m.update(advice85=[],advice_usage85=dict(events={"MISSING_CAMERA":2,"unknown":123},
+                                                blocked_frames={"NO_FLOOR_FIX":8}))
+        with closing(sqlite3.connect(memory.path)) as db,db:
+            memory.save(db,"c"*32,dict(preview=False,mission78=m),fingerprint(data))
+        self.assertEqual(memory.skill_usage(atlas,"MEETING",digest)["audit"],
+                         dict(visits=1,events={"MISSING_CAMERA":2},blocked_frames={"NO_FLOOR_FIX":8}))
 
     def test_live_worker_propagates_loaded_version_even_without_a_choice(self):
         from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,serving
