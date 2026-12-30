@@ -1,47 +1,117 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 320" width="1000" height="320" role="img" aria-labelledby="title desc" lang="zh-CN">
-  <title id="title">EmbodiOpt 五个核心模块</title>
-  <desc id="desc">记忆系统为大模型提供上下文。大模型选择工具与技能。原地观察直接执行，运动任务经过规划。执行结果反馈给规划系统并写入记忆。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">EmbodiOpt 在线执行与离线技能优化</title>
+  <desc id="desc">在线任务从左向右。记忆系统提供上下文，本地模型选择工具与技能，运动任务由规划器与 AS2 控制器执行。观测返回规划器，结果写入记忆。离线流程从右向左。Harness 汇总轨迹，云端提出技能补丁，本地验证后可发布或回滚。已发布的绕行规则供后续任务使用。</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-      <path d="M0 0 10 5 0 10Z" fill="#5e657c"/>
-    </marker>
     <style>
-      text{font-family:"Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif;text-anchor:middle;fill:#222840;font-size:26px;font-weight:600}
-      .note text{font-size:19px;font-weight:400;fill:#525974}
-      .node{stroke:#9383cb;stroke-width:1.7;fill:#f4f1ff}
+      text{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif;text-anchor:middle;fill:#172743;font-size:25px;font-weight:700}
+      .sub{font-size:19px;font-weight:400;fill:#475879}
+      .wire{fill:none;stroke:#5d7296;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round;marker-end:url(#arrow)}
+      .return{stroke:#6553c9;marker-end:url(#purple)}
+      .learn{stroke:#087e76;marker-end:url(#green)}
+      .tag{font-size:19px;fill:#5545b8;font-weight:500}
+      .note{font-size:19px;fill:#096e68;font-weight:500}
+      .online{fill:#fff;stroke:#c4cee7;stroke-width:1.6}
+      .offline{fill:#fff;stroke:#9acfc7;stroke-width:1.6}
+      .icon{fill:none;stroke:#4b5d89;stroke-width:2.8;stroke-linecap:round;stroke-linejoin:round}
     </style>
+    <marker id="arrow" orient="auto" markerWidth="5" markerHeight="6" refX="9" refY="5" viewBox="0 0 10 10"><path d="M0 0 10 5 0 10Z" fill="#5d7296"/></marker>
+    <marker id="purple" orient="auto" markerWidth="5" markerHeight="6" refX="9" refY="5" viewBox="0 0 10 10"><path d="M0 0 10 5 0 10Z" fill="#6553c9"/></marker>
+    <marker id="green" orient="auto" markerWidth="5" markerHeight="6" refX="9" refY="5" viewBox="0 0 10 10"><path d="M0 0 10 5 0 10Z" fill="#087e76"/></marker>
   </defs>
-  <rect width="1000" height="320" rx="12" fill="#fff"/>
-  <g fill="none" stroke="#5e657c" stroke-width="2.4" marker-end="url(#arrow)">
-    <path d="M270 73H376"/>
-    <path d="M620 73H726"/>
-    <path d="M150 199V125"/>
-    <path d="M850 125V197"/>
-    <path d="M812 199V125" stroke-dasharray="6 5"/>
-    <path d="M500 123V197"/>
-    <path d="M380 249H274"/>
+
+  <rect width="1200" height="520" rx="22" fill="#fff"/>
+  <rect x="8" y="8" width="1184" height="274" rx="18" fill="#f4f5fd"/>
+  <rect x="8" y="298" width="1184" height="214" rx="18" fill="#edf9f7"/>
+
+  <!-- Online tasks move left to right. Sensor feedback stays on the onboard loop. -->
+  <text x="82" y="49" style="font-size:22px;fill:#4941a6">在线执行</text>
+  <path class="wire return" d="M1060 74V55Q1060 41 1046 41H728 M527 41H196Q182 41 182 55V71"/>
+  <text class="tag" x="628" y="48">任务结果与绕行反馈</text>
+  <path class="wire" d="M232 145H265"/>
+  <path class="wire" d="M462 145H495"/>
+  <path class="wire" d="M692 145H725"/>
+  <path class="wire" d="M922 145H955"/>
+
+  <g transform="translate(140 0)">
+    <rect class="online" x="-98" y="75" width="196" height="140" rx="14"/>
+    <g class="icon" transform="translate(0 113)">
+      <ellipse rx="18" ry="6.5" cy="-12"/>
+      <path d="M-18-12V12C-18 21 18 21 18 12V-12 M-18 0C-18 9 18 9 18 0"/>
+    </g>
+    <text y="164">记忆系统</text>
+    <text class="sub" y="195">会话与站点经验</text>
   </g>
-  <g class="note">
-    <text x="674" y="59">运动任务</text>
-    <text x="552" y="167">原地观察</text>
+  <g transform="translate(370 0)">
+    <rect x="-98" y="75" width="196" height="140" rx="14" fill="#5648b9"/>
+    <g class="icon" style="stroke:#fff" transform="translate(0 113)">
+      <path d="M-18-9Q-18-16-11-16H11Q18-16 18-9V5Q18 12 11 12H-2L-12 19V12Q-18 12-18 5Z"/>
+      <path d="M-9-2H-8 M0-2H1 M9-2H10" stroke-width="4"/>
+    </g>
+    <text y="164" style="fill:#fff">本地大模型</text>
+    <text class="sub" y="195" style="fill:#fff">Qwen3.5-4B</text>
   </g>
-  <g>
-    <rect class="node" x="30" y="23" width="240" height="100" rx="9"/>
-    <rect class="node" x="380" y="23" width="240" height="100" rx="9"/>
-    <rect class="node" x="730" y="23" width="240" height="100" rx="9"/>
-    <rect class="node" x="30" y="199" width="240" height="100" rx="9"/>
-    <rect class="node" x="380" y="199" width="590" height="100" rx="9"/>
+  <g transform="translate(600 0)">
+    <rect class="online" x="-98" y="75" width="196" height="140" rx="14"/>
+    <g class="icon" transform="translate(0 113)">
+      <rect x="-17" y="-16" width="13" height="13" rx="3"/>
+      <rect x="-17" y="4" width="13" height="13" rx="3"/>
+      <rect x="4" y="4" width="13" height="13" rx="3"/>
+      <path d="M11-18V-4 M4-11H18" stroke="#6553c9"/>
+    </g>
+    <text y="164">工具与技能</text>
+    <text class="sub" y="195">巡检 · 找物 · 跟随</text>
   </g>
-  <text x="150" y="65">大模型</text>
-  <text x="500" y="65">工具与技能</text>
-  <text x="850" y="65">规划系统</text>
-  <text x="150" y="241">记忆系统</text>
-  <text x="675" y="241">执行与反馈系统</text>
-  <g class="note">
-    <text x="150" y="98">Qwen3.5-4B</text>
-    <text x="500" y="98">巡检 · 找物 · 跟随</text>
-    <text x="850" y="98">任务调度 · 路径规划</text>
-    <text x="150" y="274">会话历史 · 绕行记录</text>
-    <text x="675" y="274">相机 · 雷达 · AS2 运控</text>
+  <g transform="translate(830 0)">
+    <rect class="online" x="-98" y="75" width="196" height="140" rx="14"/>
+    <g class="icon" transform="translate(0 113)">
+      <circle cx="-14" cy="13" r="4.5"/>
+      <path d="M-9 13H10C19 13 19 0 10 0H-10C-19 0-19-13-10-13H14 M8-19L15-13 8-7"/>
+    </g>
+    <text y="164">规划系统</text>
+    <text class="sub" y="195">全局路径 · 局部避障</text>
   </g>
+  <g transform="translate(1060 0)">
+    <rect class="online" x="-98" y="75" width="196" height="140" rx="14"/>
+    <g class="icon" transform="translate(0 113)">
+      <rect x="-21" y="-11" width="37" height="11" rx="4"/>
+      <path d="M16-8L21-15H27V-7H23 M-16 0L-10 8-16 17 M10 0L16 8 10 17 M-7 1L-2 8-6 15 M1 1L7 8 3 15"/>
+    </g>
+    <text y="164">执行与反馈</text>
+    <text class="sub" y="195">运动复核 · AS2 运控</text>
+  </g>
+  <path class="wire" d="M1002 217V237Q1002 248 991 248H982 M876 248H841Q830 248 830 237V220"/>
+  <text class="sub" x="929" y="255">实时观测</text>
+
+  <!-- Offline proposals never control the robot. Only a released skill returns. -->
+  <path class="wire learn" d="M1096 217V335"/>
+  <text class="note" x="1036" y="272">实机轨迹</text>
+  <path class="wire learn" d="M370 339V220"/>
+  <text class="note" x="436" y="272">已发布技能</text>
+  <text x="140" y="379" style="font-size:24px;fill:#086f67">离线优化</text>
+  <text class="sub" x="140" y="411">按需启用</text>
+  <path class="wire learn" d="M962 389H934"/>
+  <path class="wire learn" d="M732 389H704"/>
+  <path class="wire learn" d="M502 389H474"/>
+  <g transform="translate(1060 0)">
+    <rect class="offline" x="-98" y="340" width="196" height="98" rx="13"/>
+    <text y="381">Harness</text>
+    <text class="sub" y="415">轨迹整理与复盘</text>
+  </g>
+  <g transform="translate(830 0)">
+    <rect class="offline" x="-98" y="340" width="196" height="98" rx="13"/>
+    <text y="381">Qwen4-Max</text>
+    <text class="sub" y="415">生成技能补丁</text>
+  </g>
+  <g transform="translate(600 0)">
+    <rect class="offline" x="-98" y="340" width="196" height="98" rx="13"/>
+    <text y="381">本地评测</text>
+    <text class="sub" y="415">新旧对照 · 独立验证</text>
+  </g>
+  <g transform="translate(370 0)">
+    <rect class="offline" x="-98" y="340" width="196" height="98" rx="13"/>
+    <text y="381">版本管理</text>
+    <text class="sub" y="415">发布与回滚</text>
+  </g>
+  <path class="wire learn" d="M574 439V463Q574 476 587 476H619 M811 476H843Q856 476 856 463V443"/>
+  <text class="note" x="715" y="483">训练退化时二次反思</text>
 </svg>

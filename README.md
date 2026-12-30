@@ -1,9 +1,10 @@
 <h1 align="center">EmbodiOpt</h1>
 
-<p align="center">基于真实执行轨迹优化技能的具身智能体框架</p>
+<p align="center">面向宇树 AS2 的具身智能体，用自然语言调度巡检与跟随，用实机轨迹改进绕行策略。</p>
 
 <p align="center">
-  <a href="https://github.com/DLY-23221/EmbodiOpt/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4"><strong>实机合辑</strong></a>　·　
+  <a href="#实机案例"><strong>实机案例</strong></a>　·　
+  <a href="https://github.com/DLY-23221/EmbodiOpt/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4">视频合辑</a>　·　
   <a href="#系统架构">系统架构</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="docs/agent.md">Agent</a>　·　
@@ -14,15 +15,45 @@
   <a href="docs/mapping99.md">建图</a>
 </p>
 
-![机器人区实拍，AS2 从展台侧面靠近，直到两台站立和一台坐着的机器人同时入镜。左侧曲线同步显示到观察点的估计距离。](docs/assets/patrol/robot.webp)
+## 实机案例
 
-<p align="center"><sub>第一视角 · 机器人区　｜　左侧曲线来自同一段导航日志，显示 AS2 到预设观察点的估计距离。</sub></p>
+<table>
+  <tr>
+    <th width="50%">多点巡检 · 小车区与三处灭火器</th>
+    <th width="50%">设备清点 · 机器人区与定点返程</th>
+  </tr>
+  <tr>
+    <td><a href="docs/assets/patrol/cart-ext-hud.gif"><img src="docs/assets/patrol/cart-ext-hud.gif" width="100%" alt="AS2 从小车区依次前往灭火器 A、B、C，界面同步显示第一视角、局部地图和运动指令"></a></td>
+    <td><a href="docs/assets/patrol/robot-home-hud.gif"><img src="docs/assets/patrol/robot-home-hud.gif" width="100%" alt="AS2 到机器人区取景后切换至 HOME，沿通道返回并调整朝向"></a></td>
+  </tr>
+  <tr>
+    <td valign="top"><strong>4/4 处完成</strong>　小车区实见 2 辆车，A、B、C 三个点位各确认 1 具灭火器。</td>
+    <td valign="top"><strong>清点后成功返程</strong>　到站拍摄的三帧画面均检出 3 台机器人，随后返回指定区域并调整朝向。</td>
+  </tr>
+</table>
+
+两段动图分别来自独立的实机任务。点击可放大查看，左下角显示地图与路线，右侧的 `PLAN` 和 `SDK` 分别显示规划指令与运控请求。
+
+<a name="系统结构"></a>
+
+## 系统架构
+
+![EmbodiOpt 在线执行与离线优化。记忆为本地模型提供上下文，工具调用驱动规划与执行。Harness 汇总实机轨迹，云端提出候选绕行规则，经本地验证和发布后供后续任务使用。](docs/assets/architecture.svg)
+
+**在线执行**　本地 Qwen3.5-4B 根据指令选择工具和目标。导航模块结合语义地图与实时雷达规划路线，持续受阻时可请模型参考近期尝试选择绕行方案。运动控制器独立复核机身扫掠与制动距离。
+
+**离线优化**　启用云端复盘后，Qwen4-Max 根据轨迹摘要和当前绕行规则生成技能补丁。若训练题表现退化，Harness 可将新旧决策差异反馈给模型进行二次反思。候选规则通过本地对照评测和独立验证后才可发布，实机通行效果仍需现场验证。
+
+[查看执行流程](docs/architecture.md) · [查看技能验证与回退](docs/harness.md#发布已评审的指定版本) · [放大架构图](docs/assets/architecture.svg)
 
 ## 实机巡检
 
-> 检查小车和机器人的数量，看看三处灭火器还在不在，再去会议室看看有没有人，最后返回指定位置。
+<details>
+<summary>展开第一视角实拍 · 机器人区、小车区、灭火器、会议室与返程</summary>
 
-以上为任务示例。
+![机器人区实拍，AS2 从展台侧面靠近，直到两台站立和一台坐着的机器人同时入镜。左侧曲线同步显示到观察点的估计距离。](docs/assets/patrol/robot.webp)
+
+<p align="center"><sub>第一视角 · 机器人区　｜　左侧曲线来自同一段导航日志，显示 AS2 到预设观察点的估计距离。</sub></p>
 
 <table>
   <tr>
@@ -39,7 +70,9 @@
   </tr>
 </table>
 
-[查看人员跟随实拍](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示)　·　[查看巡检日报示例](examples/README.md#日报示例)　
+</details>
+
+[查看人员跟随实拍](https://github.com/DLY-23221/as2-person-follow/tree/c08310a6ca6efd31907fd88b52e2de72cc4a755e#实机演示)　·　[查看巡检日报示例](examples/README.md#日报示例)
 
 ## 支持的任务
 
@@ -122,15 +155,7 @@ bash follow.sh --agent '运行规划仿真'
 
 </details>
 
-<a name="系统结构"></a>
-
-## 系统架构
-
-![EmbodiOpt 架构图，包括大模型、记忆系统、规划系统、工具与技能、执行与反馈系统](docs/assets/architecture.svg)
-
-本地 Qwen3.5-4B 负责工具选择和绕行决策。启用云端复盘后，Qwen4-Max 根据历史轨迹摘要提出绕行规则修改建议。候选规则须通过本地训练题与独立验证题的对照测试才能发布，实机仍按最新雷达数据复核动作。
-
-[查看执行流程](docs/architecture.md) · [查看技能验证与回退](docs/harness.md#发布已评审的指定版本) · [放大架构图](docs/assets/architecture.svg)
+## 项目结构
 
 <details>
 <summary>代码目录</summary>
