@@ -19,8 +19,8 @@
 
 <table>
   <tr>
-    <th width="50%">多点巡检 · 小车区与三处灭火器</th>
-    <th width="50%">设备清点 · 机器人区与定点返程</th>
+    <th width="50%">多点巡检 · 输入：检查小车数量，以及三个灭火器是否还在原地</th>
+    <th width="50%">设备清点 · 输入：检查机器人数量，并返回返回点</th>
   </tr>
   <tr>
     <td><a href="docs/assets/patrol/cart-ext-hud.gif"><img src="docs/assets/patrol/cart-ext-hud.gif" width="100%" alt="AS2 从小车区依次前往灭火器 A、B、C，界面同步显示第一视角、局部地图和运动指令"></a></td>
