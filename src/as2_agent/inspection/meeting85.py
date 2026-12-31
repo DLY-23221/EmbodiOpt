@@ -720,8 +720,12 @@ class MeetingVisit:
             current=pose[2]
             normal=staging(door)[2]
             desired=wrap(door.heading(pose)-current)
-            for turn in (desired,wrap(normal-current),math.radians(-2),math.radians(2)):
-                bearing=current+turn
+            # Aiming through the centre can leave the nose against the
+            # far jamb. Also try the bisector with the wall normal.
+            perpendicular=wrap(normal-current)
+            middle=wrap(perpendicular+.5*wrap(desired-perpendicular))
+            for turn in dict.fromkeys((middle,desired,perpendicular,math.radians(-2),math.radians(2))):
+                bearing=wrap(current+turn)
                 if (abs(turn)<=math.radians(1) or abs(wrap(bearing-normal))>EXTERIOR_VIEW_RAD
                         or any(abs(wrap(bearing-r.get("choices",{}).get("TURN",bearing+1)))<.01 for r in self.retries)):
                     continue
@@ -785,6 +789,10 @@ class MeetingVisit:
         if not all(s.get("jambs_verified") and not s.get("panel")
                    and s.get("entry85",{}).get("envelope_m") is not None
                    and s["through_cells"]>=8 and s["through_span_m"]>=.15 for s in scans):
+            return False
+        if (self.views==MEETING_PATROL and not self.exiting
+                and any(s.get("forward_check") in ("OFF_AXIS","ATLAS","JOIN_BLOCKED") for s in scans)):
+            # retry_entry compares checked bearings before committing to a pivot.
             return False
         if abs(wrap(self.centre_heading(door,pose)-pose[2]))<=math.radians(3):
             return False

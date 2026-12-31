@@ -312,6 +312,17 @@ def inbound_options(visit, door, pose, scene, live, *, bearing=None):
                    & (ground[:,0]*cosine < depth+.9)]
     if len(floor)<8 or np.ptp(floor[:,1])<.15:
         return {}
+    if bearing is not None:
+        # A retry will first face this way, then run forward_entry on fresh
+        # scans. A valid curve alone does not prove the straight test fits.
+        end = np.r_[sill + axis * (visit.beyond_m / cosine), start[2]]
+        line = np.vstack((pose, start, end))
+        line[:, 2] = np.unwrap(line[:, 2])
+        local = dense(np.c_[(line[:, :2]-pose[:2]) @ frame, line[:, 2]-pose[2]+scene.yaw])
+        if (not free(posts, local) or not live_free(scene, hits, local)
+                or sweep(scene, local, True) != "CLEAR" or corridor56(scene, local) < PASSAGE
+                or not clear(visit.grid, visit.lo, line, PASSAGE)):
+            return {}
     choices = {}
     # These are search samples, not waypoint arrival tolerances. The bend can
     # start at the sill or later, only with room for both swept rear corners.

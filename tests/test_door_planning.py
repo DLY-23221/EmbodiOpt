@@ -48,6 +48,44 @@ class DoorPlanning(unittest.TestCase):
         self.assertLessEqual(abs(k),arcs.APPROACH_CURVATURE)
         self.assertIsNone(arcs.inbound_path(door,pose,goal,1.22))
 
+    def test_curve_does_not_qualify_a_bearing_with_a_blocked_forward_probe(self):
+        visit=SimpleNamespace(stations={"R":[1.5,-.42,-.45]},views=["C","R"],
+                              grid=None,lo=None,beyond_m=.50)
+        door=SimpleNamespace(mid=np.zeros(2),centre=np.zeros(2),out=np.array([-1.,0.]),
+                             along=np.array([0.,1.]),width=.8,lock={"width_m":.8})
+        live=SimpleNamespace(yaw=0.,relative=lambda xy:xy)
+        pose=np.array([-.7,0.,0.])
+        floor=np.array([[1.1,y] for y in np.linspace(-.15,.15,12)])
+        with patch.object(arcs,"through_floor",return_value=floor), \
+             patch.object(arcs,"sweep",return_value="CLEAR"), \
+             patch.object(arcs,"corridor56",return_value=.48), \
+             patch.object(arcs,"clear",side_effect=lambda grid,lo,path,w:len(path)>3):
+            self.assertTrue(arcs.inbound_options(visit,door,pose,live,live))
+            self.assertFalse(arcs.inbound_options(visit,door,pose,live,live,bearing=0.))
+
+    def test_retry_checks_intermediate_bearing_before_collecting_new_scans(self):
+        door=SimpleNamespace(mid=np.zeros(2),out=np.array([-1.,0.]),lock={"frames":3},
+                             along=np.array([0.,1.]),heading=lambda pose: np.deg2rad(8.))
+        visit=meeting.MeetingVisit.__new__(meeting.MeetingVisit)
+        visit.reset()
+        visit.views=meeting.MEETING_PATROL
+        visit.anchor={"accepted":True}
+        visit.state="BLOCKED"
+        pose=np.array([-.85,.12,0.])
+        for seq in range(3):
+            visit.scans[seq]=dict(stamp_ns=seq,through_cells=50,through_span_m=.4,
+                jambs_verified=True,entry85=dict(envelope_m=.42),forward_check="OFF_AXIS",
+                state="BLOCKED",strip_hits=0)
+        def check(*args,bearing):
+            return {20:.46} if np.isclose(bearing,np.deg2rad(4.)) else {}
+        with patch.object(arcs,"inbound_options",side_effect=check):
+            self.assertFalse(visit.try_realign(door,pose))
+            self.assertTrue(visit.retry_entry(door,None,pose,lambda:None))
+        self.assertAlmostEqual(visit.aim_yaw,np.deg2rad(4.))
+        self.assertFalse(visit.scans)
+        self.assertEqual(visit.index,0)
+        self.assertEqual(visit.state,"EXTERIOR")
+
     def test_no_curve_upgrade_without_three_matching_corridors(self):
         line=dict(envelope_m=.38,opening_m=.45,end=[.5,0.,0.],sill=[0.,0.])
         scans=[dict(forward85=line,bends85={20:.44,30:.43}) for _ in range(3)]
