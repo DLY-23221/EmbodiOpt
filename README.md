@@ -5,6 +5,7 @@
 <p align="center">
   <a href="#实机案例"><strong>实机案例</strong></a>　·　
   <a href="https://github.com/DLY-23221/EmbodiOpt/raw/refs/heads/main/docs/assets/patrol/as2-lab.mp4">视频合辑</a>　·　
+  <a href="#语义地图">语义地图</a>　·　
   <a href="#系统架构">系统架构</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="docs/agent.md">Agent</a>　·　
@@ -43,6 +44,14 @@
 **离线优化**　启用云端复盘后，Qwen4-Max 根据轨迹摘要和当前绕行规则生成技能补丁。若训练题表现退化，Harness 可将新旧决策差异反馈给模型进行二次反思。候选规则通过本地对照评测和独立验证后才可发布，实机通行效果仍需现场验证。
 
 [查看执行流程](docs/architecture.md) · [查看技能验证与回退](docs/harness.md#发布已评审的指定版本) · [放大架构图](docs/assets/architecture.svg)
+
+## 语义地图
+
+[![实验室语义地图，标注会议室、机器人区、小车区、三个灭火器点位及固定返回点](docs/assets/semantic-map.svg)](docs/assets/semantic-map.svg)
+
+颜色标出巡检区域，箭头标出观察位置和朝向。例如，检查会议室时，机器人先在门外核实通道，满足通行条件后再进入室内向右取景。两处照片共同用于判断人员和照明情况。
+
+图由当前巡检底图 `patrol_low10_meeting_right38` 导出，已旋转并缩小以便阅读。白色表示建图时的空闲区域，实际通行还需结合当前雷达观测。原始点云、照片和可执行地图保留在本机。
 
 ## 实机巡检
 
