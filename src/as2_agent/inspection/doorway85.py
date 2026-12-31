@@ -48,14 +48,16 @@ def measured_jambs(door,outline,hits,*,anchored=False):
 
 
 class DoorView:
-    def __init__(self,door,goal,*,source_pose=None):
+    def __init__(self,door,goal,*,source_pose=None,exiting=False):
         ends=np.asarray(door,float)
         self.mid=ends.mean(axis=0)
         self.width=math.dist(*ends)
         self.along=(ends[1]-ends[0])/self.width
         self.out=np.array([self.along[1],-self.along[0]])
         self.goal=np.array(goal,float)
-        if (self.goal[:2]-self.mid)@self.out<0:
+        # out points toward the sensor side. An exit goal lies across the door.
+        self.exiting=exiting
+        if ((self.goal[:2]-self.mid)@self.out<0)!=exiting:
             self.out*=-1
         self.axes=np.column_stack((self.along,self.out))
         self.offset=(self.goal[:2]-self.mid)@self.axes
@@ -135,7 +137,13 @@ class DoorView:
         return np.r_[centre,width]
 
     def observe(self,live,pose,stamp,evidence=None):
-        if self.lock is not None or math.dist(pose[:2],self.goal[:2])>1.25:
+        if self.lock is not None:
+            return False
+        if self.exiting:
+            along,depth=(pose[:2]-self.mid)@self.axes
+            if not 0.<depth<=1.85 or abs(along)>1.25:
+                return False
+        elif math.dist(pose[:2],self.goal[:2])>1.25:
             return False
         if self.samples and stamp<=self.samples[-1][0]:
             return False
@@ -171,10 +179,16 @@ class DoorView:
         if not all(type(x) in (int,float) and math.isfinite(x) for x in fields):
             return False
         u,v,width,frames=fields
-        stand=self.offset[1]-v
+        # Keep the original bound on jamb displacement for exit scans.
+        # No indoor camera position is needed to register the doorway.
+        stand=(.60 if self.exiting else self.offset[1])-v
         if (type(frames)!=int or not 3<=frames<=self.samples.maxlen or abs(u)>.55
                 or not -.20<=v<=.65 or abs(width-self.width)>.16 or stand<.48):
             return False
+        if self.exiting:
+            self.centre=self.mid+self.axes@[u,v]
+            self.lock=measurement.copy()
+            return True
         # Intersect the taught camera direction with the measured door plane.
         forward=rot(self.goal[2])[:,0]
         if forward@self.out>-.85:

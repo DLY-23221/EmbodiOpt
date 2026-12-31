@@ -9,12 +9,51 @@ from as2_agent.inspection.departure85 import MOVES
 from as2_agent.inspection.pose85 import HOME_FACE_RADIUS_M, HOME_RADIUS_M
 from as2_agent.navigation.grid50 import D, PASSAGE, rot, wrap
 from as2_agent.navigation.lattice50 import corridor56, layers, sweep
-from as2_agent.navigation.recovery57 import yaw_path
+from as2_agent.navigation.recovery57 import assess, straight, yaw_path
 from as2_agent.inspection.semantic85 import project_fixed
 from as2_agent.navigation.tune63 import REVERSE_SHORT_PROBE, reverse_reach
 
 
 SHORT_RETREATS_M = (.05, .075, .10, .125, .15, .175)
+MAX_RECENTER_REPEATS = 3
+INDOOR_CHECK_LIMIT = 3
+
+
+class PivotTravel:
+    """Travel during acknowledged zero-translation turns, in one odometry frame."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.origin=None
+        self.last_stamp=0
+        self.direction=0
+        self.forward=0.
+
+    def update(self,odom,stamp,rate):
+        if self.origin is not None and not 0<stamp-self.last_stamp<=500_000_000:
+            self.reset()
+        if rate is not None and not math.isfinite(rate):
+            self.reset()
+            return None
+        if rate:
+            if self.origin is None or rate*self.direction<0:
+                self.origin=odom.copy()
+                self.direction=math.copysign(1.,rate)
+            self.last_stamp=stamp
+        elif self.origin is None:
+            return None
+        delta=odom[:2]-self.origin[:2]
+        along,side=delta@rot(odom[2])
+        self.forward=max(0.,float(along))
+        # Include coast in the forward allowance without refreshing the turn
+        # timestamp or initiating a correction from unacknowledged motion.
+        if not rate:
+            return None
+        return dict(forward_m=round(self.forward,4),side_m=round(float(side),4),
+                    net_m=round(float(np.linalg.norm(delta)),4),
+                    yaw_rad=round(wrap(odom[2]-self.origin[2]),4))
 
 
 class TurnRecovery:
@@ -36,12 +75,47 @@ class TurnRecovery:
         self.retreat=None
         self.replan_outside=False
         self.reported=False
+        self.correction=None
+        self.reentered=False
+        self.repeats=0
+        self.failed_scans=set()
 
     def accept_motion(self,kind):
         # A transient veto keeps the same remaining distance. Once a
         # different motion passes review, that reverse origin is obsolete.
         if kind!="BACKUP" or self.active!="BACKUP":
             self.retreat=None
+
+    def note_reentry(self,odom):
+        """Only a verified facing command inside the area can finish a correction."""
+        if self.correction is None or self.reentered:
+            return
+        _,start,dock,_=self.correction
+        # Compare in the original odometry frame. A map correction alone
+        # must not turn a failed or vetoed leg into a new allowance.
+        if np.linalg.norm(start[:2]-dock)-np.linalg.norm(odom[:2]-dock)>=.04:
+            self.reentered=True
+        else:
+            # Don't credit later displacement during the pivot to this step.
+            self.correction=None
+
+    def recheck_adjustment(self,odom,angle,detail):
+        """Recheck a direction after a useful translation AND a useful turn."""
+        detail["repeats"]=self.repeats
+        if (not self.reentered or self.correction is None or self.active
+                or self.retreat is not None or self.repeats>=MAX_RECENTER_REPEATS):
+            return
+        kind,start,_,before=self.correction
+        remaining=wrap(before-wrap(odom[2]-start[2]))
+        if kind not in self.used or abs(before)-max(abs(remaining),abs(angle))<math.radians(5):
+            return
+        # Only renew this one budget. step() still constructs a new measured
+        # leg from standstill with fresh lidar, terrain, sweep and brake checks.
+        self.used.remove(kind)
+        self.repeats+=1
+        self.correction=None
+        self.reentered=False
+        detail.update(rechecked=kind,repeats=self.repeats)
 
     @staticmethod
     def preview(scene,mode,length,angle,odom,destination,radius,*,allow_exit=False,aim=None,
@@ -69,17 +143,20 @@ class TurnRecovery:
         return 'REPLAN_OUTSIDE' if outside else 'CLEAR'
 
     @staticmethod
-    def home_steps(odom,destination):
-        """Rank fixed-heading corrections by progress toward the return area."""
+    def home_steps(odom,destination,*,radius=HOME_FACE_RADIUS_M,forward=False):
+        """Rank fixed-heading steps that can reach the requested station radius."""
         local=(destination-odom[:2])@rot(odom[2])
         choices={}
-        for mode in ('BACKUP','LEFT','RIGHT'):
+        modes=('BACKUP','LEFT','RIGHT')
+        if forward:
+            modes+=('FORWARD',)
+        for mode in modes:
             axis,step,_=MOVES[mode]
             # A rear leg can be shortened. Avoid an outward side step even
             # when the final heading would have enough turning space.
             along=float(local@axis)
             length=min(along,step) if mode=='BACKUP' else step
-            if along>0 and np.linalg.norm(local-np.asarray(axis)*length)<=HOME_FACE_RADIUS_M:
+            if along>0 and np.linalg.norm(local-np.asarray(axis)*length)<=radius:
                 choices[mode]=along
         return sorted(choices,key=choices.get,reverse=True)
 
@@ -123,7 +200,7 @@ class TurnRecovery:
         return False
 
     def step(self,planner,r,g,live,bound,pose,odom,diag,point,scan,radius,*,allow_exit=False,aim=None,
-             entry_modes=None,entry_distances=None,home_steps=None):
+             entry_modes=None,entry_distances=None,home_steps=None,resume_seq=None):
         checks={}
         status=diag['turn_recovery85']=dict(checks=checks)
         diag['phase']='TURN_BLOCKED'
@@ -131,6 +208,10 @@ class TurnRecovery:
             status['waiting']='BRAKE'
             return None
         scene=project_fixed(bound,pose,self.fixed)
+        # A recentering leg must stay inside the checked stopping radius,
+        # including on subsequent frames with no new list of directions.
+        if home_steps is not None or (self.active and self.correction is not None):
+            allow_exit=False
         # Prefer the shorter step away from the turn. The other side may
         # be the only way to free the trailing corner.
         sides=('RIGHT','LEFT') if diag['heading85']>0 else ('LEFT','RIGHT')
@@ -140,11 +221,14 @@ class TurnRecovery:
             status['home_steps']=options
         for mode in ([self.active] if self.active else options):
             reverse=mode=='BACKUP'
-            kind='BACKUP' if reverse else 'SIDESTEP'
+            forward=mode=='FORWARD'
+            kind='BACKUP' if reverse else 'DRIVE' if forward else 'SIDESTEP'
             # Freeing a pivot and aligning a newly measured doorway are
             # different goals. Neither goal gets a retry per direction.
             entry_side=bool(entry_modes and not reverse)
             budget='DOOR_SIDESTEP' if entry_side else kind
+            if entry_side and resume_seq is not None:
+                budget="DOOR_REMAINDER"
             if not self.active:
                 if budget in self.used:
                     checks[mode]='ALREADY_TRIED'
@@ -153,7 +237,7 @@ class TurnRecovery:
                     if not (r.get('back57') and r.get('trail58')) or live.reverse_hold63:
                         checks[mode]='REVERSE_DISABLED'
                         continue
-                elif not r.get('side63') or not r.get('strips57',{}).get(mode.lower(),{}).get('raw_ok58'):
+                elif not forward and (not r.get('side63') or not r.get('strips57',{}).get(mode.lower(),{}).get('raw_ok58')):
                     checks[mode]='SIDE_SCAN'
                     continue
 
@@ -162,6 +246,17 @@ class TurnRecovery:
             # commanded distance. SideStep/Retreat own the fixed odometry anchor.
             axis,step,reserve=MOVES[mode]
             reach=step+reserve
+            if forward and not self.active and assess(scene,straight(scene,step))!='CLEAR':
+                checks[mode]='FORWARD_BLOCKED'
+                continue
+            plane=getattr(scene,"recovery_plane85",None)
+            if plane is not None and (rot(scene.yaw)@axis)@plane[0]*reach>=plane[1]:
+                checks[mode]='DOOR_PLANE'
+                if self.active:
+                    self.active=None
+                    planner.reset_leg()
+                    return None
+                continue
             waypoint=odom[:2]+rot(odom[2])@np.asarray(axis)*reach
             goal=SimpleNamespace(target=waypoint,range_m=reach,standoff=0.)
             attempt=copy(scene)
@@ -170,6 +265,7 @@ class TurnRecovery:
                 # Shorten the measured leg only. The full side probe remains mandatory.
                 step=(entry_distances or {}).get(mode,step)
                 attempt.entry_side_m85=step
+                attempt.resume_entry85=resume_seq
             if reverse and not allow_exit:
                 attempt.short_probe85=True
             may_exit=allow_exit and reverse and self.fixed is not None
@@ -220,8 +316,12 @@ class TurnRecovery:
             nav=trial['nav50']
             starting=not self.active
             if starting:
-                ready=(nav['mode']=='PREPARE_BACKUP' and action and planner.local.back is not None
-                       if reverse else nav['mode']=='PREPARE_SIDE' and planner.side.anchor is not None)
+                if forward:
+                    ready=action and action[0]=='APPROACH' and nav.get('result')=='TURN_ADVANCE'
+                elif reverse:
+                    ready=nav['mode']=='PREPARE_BACKUP' and action and planner.local.back is not None
+                else:
+                    ready=nav['mode']=='PREPARE_SIDE' and planner.side.anchor is not None
                 if not ready:
                     reason=trial.get('rear58',{}).get('reason') if reverse else nav.get('side63',{}).get('reason')
                     if reason in (None,'SUPPORTED','CLEAR'):
@@ -246,7 +346,10 @@ class TurnRecovery:
                 if checks[mode] not in ('CLEAR','REPLAN_OUTSIDE','REPLAN_AFTER_STEP'):
                     planner.reset_leg()
                     continue
+                self.failed_scans.clear()
                 self.active=mode
+                self.correction=None
+                self.reentered=False
                 if reverse and self.retreat is None:
                     status['origin_seq']=r['seq']
                     self.retreat=odom.copy(),length,r['seq']
@@ -257,8 +360,9 @@ class TurnRecovery:
             status['direction']=mode
             status['mode']=nav['mode']
             if starting and home_steps is not None:
-                direction={'BACKUP':'后退','LEFT':'左移','RIGHT':'右移'}[mode]
-                print(f'返程转向后偏出范围，准备保持朝向{direction} {length*100:g} 厘米，再复核位置。',flush=True)
+                self.correction=(kind,odom.copy(),point.destination.copy(),diag['heading85'])
+                direction={'BACKUP':'后退','LEFT':'左移','RIGHT':'右移','FORWARD':'前移'}[mode]
+                print(f'到站位置微调，准备保持朝向{direction} {length*100:g} 厘米，再复核位置。',flush=True)
             if entry_side and 'side63' in nav:
                 status['side63']=nav['side63'].copy()
                 if nav['side63'].get('result')=='REACHED':
@@ -280,7 +384,8 @@ class TurnRecovery:
                     self.replan_outside=True
                 if not may_exit or self.replan_outside:
                     self.used.add(kind)
-            if not starting and (not action or nav['mode']!=kind):
+            if not starting and (not action or nav['mode']!=kind
+                                 or (forward and nav.get('result')!='TURN_ADVANCE')):
                 # End this leg even when the strip was revoked. A new scan
                 # must prove the actual final heading before a turn can start.
                 self.active=None
@@ -304,7 +409,17 @@ class TurnRecovery:
             diag.update(detail)
             return action
         if home_steps is not None:
-            print('返回区短步调整未通过检查',checks,flush=True)
+            # One incomplete strip at standstill must not cause a U-turn.
+            # Recheck new scans without renewing any spent movement budget.
+            if getattr(scene,'recovery_plane85',None) is not None and any(
+                    reason!='ALREADY_TRIED' for reason in checks.values()):
+                self.failed_scans.add(r['stamp_ns'])
+                status['failed_scans']=len(self.failed_scans)
+                if len(self.failed_scans)<INDOOR_CHECK_LIMIT:
+                    status['waiting']='FRESH_SCAN'
+                    diag['phase']='STATION_ADJUST'
+                    return None
+            print('到站短步调整未通过检查',checks,flush=True)
         elif not self.reported:
             if entry_modes and set(entry_modes)=={'BACKUP'}:
                 print('门口退让暂未通过后方复核',checks.get('BACKUP'),flush=True)

@@ -10,7 +10,9 @@ from path6 import MID
 from as2_agent.inspection.doorway85 import DoorView, measured_jambs, pending_cells, through_floor
 from as2_agent.navigation.tune63 import NARROW_MAX_GAP, NARROW_WIDTH
 
-ROOM=("MEETING-C","MEETING-L","MEETING-R")
+from as2_agent.inspection.assets85 import MEETING_PATROL, MEETING_SURVEY as ROOM
+
+RIGHT_SHIFT_M=.20
 # The exterior heading tolerance does not change the collision envelope.
 EXTERIOR_VIEW_RAD=math.radians(15.)
 APPROACH_GAP_NS=round(FRAME_MAX*1e9)
@@ -25,11 +27,15 @@ DOOR_DETAIL_M=((APPROACH_FAR_M+EXIT_BEYOND_M)/math.cos(EXTERIOR_VIEW_RAD)
                +.20+math.hypot(L,B)+D)
 
 
-def registration(door,fixed,world,shift):
+def registration(door,fixed,world,shift,*,compare=None):
     """Validate a measured jamb pair with the surrounding, independent outline."""
     relative=world-door.mid-shift
     use=np.linalg.norm(relative,axis=1)<2.5
     other=abs(relative[use]@door.out)>.30
+    if compare is not None:
+        # Re-evaluate a stationary solution without treating the measured
+        # jamb itself as an independent witness against the surveyed wall.
+        other &= abs((world[use]-compare)@door.out)>.30
     result=dict(accepted=False,points=int(use.sum()),outside=int(other.sum()))
     if (fixed is None or not len(fixed) or other.sum()<12
             or not np.isfinite(shift).all() or np.linalg.norm(shift)>.60):
@@ -49,10 +55,17 @@ def registration(door,fixed,world,shift):
 def aligned_opening(door,record):
     """A small jamb-depth bias on an already aligned wall is not pose drift."""
     lock=door.lock
-    return bool(lock and abs(lock["along_m"])<=D and abs(lock["depth_m"])<=2*D
-                and abs(lock["width_m"]-door.width)<=D and lock["frames"]>=3
-                and record.get("outside",0)>=12 and record.get("before_ratio",0.)>=.90
-                and record.get("other_before",0.)>=.90)
+    if (not lock or lock["frames"]<3 or abs(lock["along_m"])>D
+            or record.get("outside",0)<12 or record.get("before_ratio",0.)<.90
+            or record.get("other_before",0.)<.90):
+        return False
+    if abs(lock["depth_m"])<=2*D and abs(lock["width_m"]-door.width)<=D:
+        return True
+    # The jamb detector may have picked the near lip of a recessed opening.
+    # A worse translation cannot move the pose. Keep the surveyed frame only
+    # within the measured throat and with independent wall support.
+    return (abs(lock["depth_m"])<=.30 and abs(lock["width_m"]-door.width)<=.16
+            and record.get("after_ratio",1.)<=record["before_ratio"])
 
 
 def threshold(door,centre,live,pose,evidence=None,*,anchored=False):
@@ -138,6 +151,52 @@ def sill_view(door,pose):
                 and abs(wrap(staging(door)[2]-pose[2]))<=EXTERIOR_VIEW_RAD)
 
 
+def right_photo_pose(data):
+    """Shift toward the entering robot's right regardless of jamb ordering."""
+    stations=data["stations"]
+    door=DoorView(data["zones"]["MEETING"]["door"],stations[MEETING_PATROL[0]])
+    goal=np.array(stations[MEETING_PATROL[1]],float)
+    goal[:2]+=RIGHT_SHIFT_M*np.array([-door.out[1],door.out[0]])
+    return goal.tolist()
+
+
+def right_entry(data,grid,lo,goal):
+    """Plan the right-camera arc tangent to the surveyed doorway normal."""
+    from as2_agent.inspection.semantic85 import in_room
+    from as2_agent.mapping.passage99 import clear
+    from as2_agent.navigation.tune63 import APPROACH_CURVATURE
+    door=DoorView(data["zones"]["MEETING"]["door"],data["stations"][MEETING_PATROL[0]])
+    stop=staging(door)
+    frame=rot(stop[2])
+    mid=np.r_[door.mid,stop[2]]
+    if not in_room(data,goal):
+        raise ValueError("会议室右侧观察点未在门框内侧留出转弯空间。")
+    # Start the tangent at the sill whenever the entire arc fits. Keep the
+    # delayed join for maps where bending here would sweep a doorpost.
+    for depth in (0.,max(.46,math.hypot(L,B))):
+        start=door.mid-depth*door.out
+        x,y=(np.asarray(goal[:2])-start)@frame
+        if x<=0:
+            raise ValueError("会议室右侧观察点未在门框内侧留出转弯空间。")
+        bearing=math.atan2(y,x)
+        k=2*y/(x*x+y*y)
+        if abs(k)>APPROACH_CURVATURE:
+            continue
+        length=2*bearing/k if abs(k)>1.e-8 else x
+        s=np.linspace(0.,length,1+math.ceil(length/.02))
+        a=s*k
+        xy=start+np.c_[s*np.sinc(a/np.pi),s*np.sinc(a/(2*np.pi))*np.sin(a/2)]@frame.T
+        arc=np.c_[xy,stop[2]+a]
+        route=np.vstack((stop,mid,arc[1:] if depth==0. else arc,goal))
+        if clear(grid,lo,route,PASSAGE):
+            return route
+    yaw=stop[2]+bearing
+    route=np.vstack((stop,mid,[*start,stop[2]],[*start,yaw],[*goal[:2],yaw],goal))
+    if not clear(grid,lo,route,PASSAGE):
+        raise ValueError("会议室右侧观察点或入室路线未通过底图机身扫掠检查。")
+    return route
+
+
 def plan_entry(data,grid,lo,path):
     """Join the exterior planner to the surveyed indoor route through the sill."""
     from as2_agent.mapping.passage99 import clear
@@ -168,7 +227,7 @@ def live_line_clear(live,pose,end,*,envelope=PASSAGE):
 
 def forward_entry(door,live,pose,scan,evidence,project,grid,lo,*,beyond_m=.50):
     """Test the current heading through an off-centre opening, without clearing cells."""
-    from as2_agent.navigation.lattice50 import dense
+    from as2_agent.navigation.lattice50 import corridor56, dense
     from as2_agent.mapping.passage99 import clear
     from as2_agent.navigation.recovery57 import assess
     def reject(reason):
@@ -193,21 +252,42 @@ def forward_entry(door,live,pose,scan,evidence,project,grid,lo,*,beyond_m=.50):
         return reject("OFF_AXIS")
     # Require cross-door ground returns on the proposed line itself.
     ground=through_floor(live)
-    behind=ground[(ground[:,0]*approach>depth+.18)&(ground[:,0]*approach<depth+.9)
-                  &(abs(ground[:,1])<envelope/2)]
-    if len(behind)<8 or np.ptp(behind[:,1])<.15:
-        return reject("NO_LINE_FLOOR")
+    behind=ground[(ground[:,0]*approach>depth+.18)&(ground[:,0]*approach<depth+.9)]
     distance=(depth+beyond_m)/approach
     end=np.r_[pose[:2]+distance*axis,pose[2]]
-    if not live_line_clear(live,pose,end,envelope=envelope):
-        return reject("LIVE_OCCUPANCY")
-    if not clear(grid,lo,[pose,end],envelope):
-        return reject("ATLAS")
+
+    def line_veto(width):
+        floor=behind[abs(behind[:,1])<width/2]
+        if len(floor)<8 or np.ptp(floor[:,1])<.15:
+            return "NO_LINE_FLOOR"
+        if not live_line_clear(live,pose,end,envelope=width):
+            return "LIVE_OCCUPANCY"
+        if not clear(grid,lo,[pose,end],width):
+            return "ATLAS"
+
+    if veto:=line_veto(envelope):
+        return reject(veto)
     scene=project()
     delta=distance*rot(scene.yaw)[:,0]
     path=dense(np.array([[0.,0.,scene.yaw],[*delta,scene.yaw]]))
-    scan["forward_check"]=assess(scene,path,envelope)
-    if scan["forward_check"]!="CLEAR":
+    # A measured throat can be wider than the centred corridor along
+    # this heading. Never shrink past a live or atlas veto.
+    width=float(corridor56(scene,path))
+    scan["path_width_m"]=width
+    opening=entry["opening_m"]
+    status=assess(scene,path,envelope)
+    if (status in ("COLLISION","NARROW") and envelope==PASSAGE
+            and entry.get("status")=="REGULAR" and opening is not None
+            and opening>NARROW_MAX_GAP and NARROW_WIDTH<=width<PASSAGE
+            and not scan.get("panel") and scan["frame_source"] in ("LIVE","ANCHOR")):
+        scan["regular_check"]=status
+        envelope=NARROW_WIDTH
+        opening=width
+        if veto:=line_veto(envelope):
+            return reject(veto)
+        status=assess(scene,path,envelope)
+    scan["forward_check"]=status
+    if status!="CLEAR":
         return None
     if scan["frame_source"]=="MISSING":
         if not max(scan["jambs"]):
@@ -225,7 +305,26 @@ def forward_entry(door,live,pose,scan,evidence,project,grid,lo,*,beyond_m=.50):
             return None
         scan["frame_source"]="CONTOUR"
     return dict(offset_m=round(offset,4),end=end.tolist(),sill=(pose[:2]+axis*(depth/approach)).tolist(),
-                opening_m=entry["opening_m"],envelope_m=envelope)
+                opening_m=opening,envelope_m=envelope)
+
+
+def crossing_line(scans):
+    """Keep the latest measured bearing and the strictest of three valid proofs."""
+    line=dict(scans[-1]["forward85"])
+    narrow=[s["forward85"]["opening_m"] for s in scans
+            if s["forward85"]["envelope_m"]==NARROW_WIDTH]
+    if narrow:
+        line.update(envelope_m=NARROW_WIDTH,opening_m=min(narrow))
+    if len(scans)==3:
+        # Only the same tangent, independently swept at regular width on
+        # every frame, can replace a narrow straight approach.
+        common=set.intersection(*(set(s.get("bends85",{})) for s in scans))
+        if common:
+            width=lambda cm:min(s["bends85"][cm] for s in scans)
+            # Enough room for a normal bend: favour the earlier, gentler tangent.
+            best=max(common,key=lambda cm:(min(.55,width(cm)),-cm))
+            line.update(bend_m=best/100,curve_width_m=width(best),envelope_m=PASSAGE)
+    return line
 
 
 def classify(scans):
@@ -296,14 +395,23 @@ class DoorRoute(list):
 
 
 class MeetingVisit:
-    """One odometry binding, a monitored crossing and two indoor views."""
+    """One odometry binding, a monitored crossing and the requested camera views."""
     exiting=False
     beyond_m=.50
 
-    def __init__(self,data,grid,lo,path):
+    views=ROOM
+
+    def __init__(self,data,grid,lo,path,*,patrol=False):
         self.data,self.grid,self.lo=data,grid,lo
         self.path=np.asarray(path,float)
-        self.entry_plan=plan_entry(data,grid,lo,self.path)
+        self.stations=data.get("stations",{})
+        if patrol:
+            self.views=MEETING_PATROL
+            goal=right_photo_pose(data)
+            self.stations={**self.stations,self.views[1]:goal}
+            self.entry_plan=right_entry(data,grid,lo,goal)
+        else:
+            self.entry_plan=plan_entry(data,grid,lo,self.path)
         self.reset()
 
     def reset(self):
@@ -321,16 +429,21 @@ class MeetingVisit:
         self.withdrawing=False
         self.withdrawals=[]
         self.realign=False
+        self.reobserved=False
         self.retries=[]
+        self.resume_seq=None
         self.adjustments={}
         self.side_distances={}
         self.aim_yaw=None
         self.exit_aligned=False
+        self.bend_start=None
+        self.camera_arc=False
+        self.bend_rejected_until=-math.inf
         self.photo_alignment=False
 
     @property
     def station(self):
-        return ROOM[self.index]
+        return self.views[self.index]
 
     def can_withdraw(self,door,pose):
         """Only translate backwards into the exterior, never past a mapped jamb."""
@@ -347,7 +460,7 @@ class MeetingVisit:
     def plan_approach(self,planner,pose,goal,**options):
         """Plan to the indoor view. Keep the pre-door fallback on coarse maps."""
         try:
-            path=planner(pose,self.data["stations"][ROOM[1]],**options)
+            path=planner(pose,self.stations[self.views[1]],**options)
         except ValueError:
             path=None
         # A rolling route can be clipped at the sill before admission. A
@@ -378,10 +491,10 @@ class MeetingVisit:
     def measure(self,door,live,pose):
         """Locate the surveyed throat in the measured contour, before atlas overlays."""
         from as2_agent.navigation.passage65 import measure_gaps
-        goal=self.entry_plan[-1,:2] if self.exiting else np.asarray(self.data["stations"][ROOM[1]][:2],float)
+        goal=self.entry_plan[-1,:2] if self.exiting else np.asarray(self.stations[self.views[1]][:2],float)
         frame=rot(pose[2]-live.yaw)
         target=(goal-pose[:2])@frame
-        result=dict(goal="EXIT" if self.exiting else ROOM[1],goal_xy_m=goal.tolist(),opening_m=None,
+        result=dict(goal="EXIT" if self.exiting else self.views[1],goal_xy_m=goal.tolist(),opening_m=None,
                     envelope_m=PASSAGE,status="NO_OPENING")
         if np.linalg.norm(pose[:2]-door.mid)>2.15:
             return result
@@ -411,7 +524,7 @@ class MeetingVisit:
         if not record["accepted"] and aligned_opening(door,record):
             # Check the map as-is. Never translate an already aligned scene
             # just to make a noisy edge coincide with the surveyed door.
-            record=registration(door,fixed,world,np.zeros(2))
+            record=registration(door,fixed,world,np.zeros(2),compare=door.centre)
             if not aligned_opening(door,record):
                 return None
             method="ATLAS"
@@ -431,17 +544,26 @@ class MeetingVisit:
         centre=door.centre if door.lock else door.mid
         registered=bool(door.lock and (self.anchor or {}).get("accepted")
                         and not (evidence.get("map47") or {}).get("reset"))
-        if not evidence.get("registered") or evidence.get("scan_ns")!=stamp:
+        if (not evidence.get("registered") or evidence.get("scan_ns")!=stamp
+                or (self.retries and stamp<=self.retries[-1].get("stamp_ns",0))):
             scan=dict(state="NO_SCAN")
         else:
             scan=threshold(door,centre,live,pose,evidence,anchored=registered)
         scan.update(source="LIDAR",stamp_ns=int(stamp))
         if registered and scan["state"] in ("OPEN","BLOCKED","PARTIAL_FRAME","NO_THROUGH_FLOOR"):
             scan["entry85"]=measurement or self.measure(door,live,pose)
-            line=forward_entry(door,live,pose,scan,evidence,project,self.grid,self.lo,
-                               beyond_m=self.beyond_m) if project else None
+            scene=project() if project else None
+            line=forward_entry(door,live,pose,scan,evidence,lambda:scene,self.grid,self.lo,
+                               beyond_m=self.beyond_m) if scene is not None else None
             if line is not None:
                 scan.update(state="OPEN",centre_state=scan["state"],forward85=line)
+                if (not self.exiting and self.views==MEETING_PATROL and not scan.get("panel")
+                        and scan["centre_state"] in ("OPEN","PARTIAL_FRAME")
+                        and approach_view(door,pose)):
+                    from as2_agent.inspection.door_arc85 import inbound_options
+                    choices=inbound_options(self,door,np.asarray(pose),scene,live)
+                    if choices:
+                        scan["bends85"]=choices
             elif scan["entry85"]["envelope_m"] is None or scan.get("forward_check") in (
                     "LIVE_OCCUPANCY","COLLISION","NARROW","ATLAS"):
                 scan.update(centre_state=scan["state"],state="BLOCKED")
@@ -456,7 +578,7 @@ class MeetingVisit:
         limit=EXTERIOR_VIEW_RAD-math.radians(2.)
         return float(normal+np.clip(wrap(door.heading(pose)-normal),-limit,limit))
 
-    def _alternatives(self,door,pose,scene,centre,width,live):
+    def _alternatives(self,door,pose,scene,centre,width,live,*,resume=None):
         """Rank exterior adjustments only. No candidate grants access to the room."""
         from as2_agent.inspection.departure85 import MOVES
         from as2_agent.navigation.lattice50 import corridor56, dense
@@ -513,9 +635,13 @@ class MeetingVisit:
             axis=rot(pose[2])@direction
             lengths=[limit]
             if mode in sides:
+                if resume:
+                    if mode!=resume["mode"]:
+                        continue
+                    limit=min(limit,resume["remaining_m"])
                 # Prefer centring on the observed gap without overshooting a jamb.
                 ideal=lateral*direction[1]
-                lengths=sorted((cm/100 for cm in range(3,round(limit*100)+1)),
+                lengths=sorted((cm/100 for cm in range(3,math.floor(limit*100+1.e-7)+1)),
                                key=lambda m: (abs(m-ideal),m))
             best_width=0.
             for length in lengths:
@@ -540,24 +666,80 @@ class MeetingVisit:
                     break
         return result,distances
 
-    def retry_entry(self,door,live,pose,project):
+    def retry_entry(self,door,live,pose,project,*,resume=None):
         """Discard a failed burst, keeping only bounded, non-authorizing hints."""
         scans=list(self.scans.values())
-        if (self.index or self.state=="CLOSED" or len(scans)!=3 or len(self.retries)>=2
+        # A stationary repeat does not consume a physical adjustment. Only
+        # one new line and one further correction can be attempted, in total.
+        adjustments=sum(bool(r.get("choices") or r.get("adjustment")) for r in self.retries)
+        if (self.index or self.state=="CLOSED" or len(scans)!=3
+                or len(self.retries)>=3 or self.rechecking
                 or not (self.anchor or {}).get("accepted") or not door.lock
                 or not approach_view(door,pose) or any(s.get("panel") for s in scans)):
             return False
+        self.resume_seq=None
+        if self.retries:
+            last=self.retries[-1]
+            stamps=[last.get("stamp_ns",0),*(s["stamp_ns"] for s in scans)]
+            if any(b<=a for a,b in zip(stamps,stamps[1:])):
+                return False
+            step=last.get("adjustment",{}).get("side63",{})
+            if not (resume and step.get("result")=="DEVIATION" and step.get("origin_seq")==resume["seq"]
+                    and all(s.get("forward_check")=="COLLISION" for s in scans)):
+                resume=None
+        else:
+            resume=None
         pose=np.asarray(pose,float)
         record=dict(state=self.state,stamp_ns=scans[-1]["stamp_ns"],
                     checks=[s.get("forward_check",s["state"]) for s in scans],
                     strip_hits=[s.get("strip_hits") for s in scans])
         self.adjustments={}
         self.side_distances={}
+        # Seeing the line clear once warrants a fresh burst, never entry.
+        # Preserve normal adjustment attempts until both have been spent.
+        recheck=(adjustments>=2 and self.state=="BLOCKED" and scans[-1].get("forward85")
+                 and any(c in ("COLLISION","NARROW") for c in record["checks"][:-1])
+                 and all(s.get("source")=="LIDAR" and s.get("strip_hits")==0
+                         and s.get("forward_check") in ("COLLISION","NARROW","CLEAR")
+                         for s in scans))
+        if adjustments>=2 and not recheck:
+            return False
+        if recheck:
+            self.aim_yaw=None
+            record["reason"]="RECHECK_CLEAR"
         entries=[s.get("entry85",{}) for s in scans]
+        # A different view only proposes a pivot. All three scans must be
+        # reacquired after the turn, with the door still sealed meanwhile.
+        if (not recheck and self.views==MEETING_PATROL and not self.exiting and project
+                and all(e.get("envelope_m") for e in entries)
+                and all(s.get("through_cells",0)>=8 for s in scans)
+                and scans[-1].get("jambs_verified")
+                and any(c in ("OFF_AXIS","ATLAS","JOIN_BLOCKED") for c in record["checks"])):
+            from as2_agent.inspection.door_arc85 import inbound_options
+            scene=project()
+            current=pose[2]
+            normal=staging(door)[2]
+            desired=wrap(door.heading(pose)-current)
+            for turn in (desired,wrap(normal-current),math.radians(-2),math.radians(2)):
+                bearing=current+turn
+                if (abs(turn)<=math.radians(1) or abs(wrap(bearing-normal))>EXTERIOR_VIEW_RAD
+                        or any(abs(wrap(bearing-r.get("choices",{}).get("TURN",bearing+1)))<.01 for r in self.retries)):
+                    continue
+                choices=inbound_options(self,door,pose,scene,live,bearing=bearing)
+                if choices:
+                    self.aim_yaw=bearing
+                    self.realign=True
+                    record.update(reason="REVIEW_CURVE",choices={"TURN":bearing},
+                                  turn_deg=round(math.degrees(turn),2))
+                    self.retries.append(record)
+                    self.scans.clear()
+                    self.approach.clear()
+                    self.state="EXTERIOR"
+                    return True
         # The door-centred strip is wider than the swept body. Returns in
         # that strip can be alongside a clear ray. After a rolling-layer
         # collision only, let the actual swept squares decide each alternative.
-        if (project and not self.sill_start and hasattr(live,"occupied63") and hasattr(live,"warning63")
+        if (not recheck and project and not self.sill_start and hasattr(live,"occupied63") and hasattr(live,"warning63")
                 and all(s.get("frame_source") in ("LIVE","ANCHOR","CONTOUR")
                             and s.get("through_cells",0)>=8 and s["through_span_m"]>=.15
                             and (s.get("strip_hits")==0 or s.get("forward_check")=="COLLISION") for s in scans)
@@ -566,7 +748,10 @@ class MeetingVisit:
             if np.linalg.norm(np.ptp(centres,axis=0))<=D:
                 centre=np.median(centres,axis=0)
                 choices,distances=self._alternatives(door,pose,project(),centre,
-                                                    max(e["envelope_m"] for e in entries),live)
+                                                    max(e["envelope_m"] for e in entries),live,resume=resume)
+                if resume and "TURN" not in choices and resume["mode"] in choices:
+                    self.resume_seq=resume["seq"]
+                    record.update(resume_seq=self.resume_seq,remaining_m=resume["remaining_m"])
                 record.update(center_xy_m=centre.tolist(),choices=choices.copy(),side_distances_m=distances.copy())
                 if "TURN" in choices:
                     self.aim_yaw=choices["TURN"]
@@ -576,19 +761,25 @@ class MeetingVisit:
                     self.side_distances=distances
                 if choices:
                     self.realign=True
-        # Repeat a stationary observation once. A second retry requires
-        # a different line to try, not another identical stop at the sill.
-        if self.retries and not record.get("choices") and not scans[-1].get("forward85"):
-            return False
+        # A newly clear last scan after a transient obstruction needs its
+        # own clean burst. Never repeat identical stationary failures.
+        if not recheck and not record.get("choices") and self.retries:
+            if len(self.retries)>=2 or not scans[-1].get("forward85"):
+                return False
         self.retries.append(record)
         self.scans.clear()
         self.approach.clear()
         self.state="EXTERIOR"
         return True
 
+    @property
+    def rechecking(self):
+        return bool(not self.index and self.retries and self.retries[-1].get("reason")=="RECHECK_CLEAR")
+
     def try_realign(self,door,pose):
         """A good camera bearing can still put the nose against a jamb."""
-        if self.sill_start or self.realign or not self.anchor or not door.lock or len(self.scans)!=3:
+        if (self.rechecking or self.sill_start or self.realign or not self.anchor
+                or not door.lock or len(self.scans)!=3):
             return False
         scans=list(self.scans.values())
         if not all(s.get("jambs_verified") and not s.get("panel")
@@ -612,6 +803,25 @@ class MeetingVisit:
             return False
         check=threshold(door,door.mid,live,pose,evidence)
         diag["threshold85"]=check
+        if self.forward and "bend_m" in self.forward:
+            if check["state"] in ("NO_SCAN","SPAN","BLOCKED") or check.get("panel",False):
+                return True
+            # Check the remaining straight part only. The controller sweeps
+            # the actual bend, including the tail, on this same scan.
+            remaining=depth+self.forward["bend_m"]
+            if remaining>0:
+                axis=rot(pose[2])[:,0]
+                cosine=-axis@door.out
+                if cosine<=0:
+                    return True
+                end=np.r_[pose[:2]+axis*remaining/cosine,pose[2]]
+                check["forward_clear"]=live_line_clear(live,np.asarray(pose),end)
+                return not check["forward_clear"]
+            return False
+        if self.exiting and self.forward and "curvature" in self.forward:
+            # The chord is not the swept route. The caller must recheck
+            # the entire outstanding arc on this same scan before motion.
+            return check["state"] in ("NO_SCAN","SPAN") or check.get("panel",False)
         if self.forward and check["state"] not in ("NO_SCAN","SPAN"):
             clear=live_line_clear(live,np.asarray(pose),np.asarray(self.forward["end"]),
                                   envelope=self.forward["envelope_m"])
@@ -619,23 +829,56 @@ class MeetingVisit:
             return not clear
         return check["state"] in ("NO_SCAN","SPAN","BLOCKED")
 
+    def regular_entry(self,door,check):
+        """Require the verified full-width crossing and fresh floor evidence."""
+        return (not self.exiting and self.index==1 and self.state=="OPEN" and door is not None
+                and bool(door.lock) and bool((self.anchor or {}).get("accepted"))
+                and not check.get("panel") and check.get("state") in ("OPEN","PARTIAL_FRAME")
+                and check.get("through_cells",0)>=8 and check.get("through_span_m",0.)>=.15
+                and (not self.forward or self.forward["envelope_m"]==PASSAGE))
+
+    def can_probe(self,door,pose,check):
+        """First inward leg only, with centre across and tail still in the sill."""
+        if not self.regular_entry(door,check):
+            return False
+        delta=pose[:2]-door.mid
+        return bool(0.<=-delta@door.out<TAIL_CLEAR_M
+                    and abs(delta@door.along)+PASSAGE/2+D<=door.width/2
+                    and -rot(pose[2])[:,0]@door.out>=math.cos(EXTERIOR_VIEW_RAD))
+
+    def entry_jambs(self,door,pose,check):
+        """Only forward steering may start while the tail is between the jambs."""
+        if self.views!=MEETING_PATROL or not self.regular_entry(door,check):
+            return None
+        if (self.forward and "bend_m" in self.forward and
+                (door.mid-pose[:2])@door.out < self.forward["bend_m"]):
+            return None
+        pairs=[]
+        for centre,width in ((door.mid,door.width),(door.centre,door.lock["width_m"])):
+            depth=(centre-pose[:2])@door.out
+            if depth<0. or abs((pose[:2]-centre)@door.along)+B+D>width/2:
+                return None
+            pairs.extend((centre-door.along*width/2,centre+door.along*width/2))
+        return np.asarray(pairs)
+
+    def indoor_margin(self,door,pose):
+        """Space for the whole body beyond both the surveyed and measured sill."""
+        from as2_agent.inspection.semantic85 import in_room
+        if (not self.index or self.exiting or self.state!="OPEN" or not (self.anchor or {}).get("accepted")
+                or not door or not door.lock or not in_room(self.data,pose)):
+            return 0.
+        depth=min(float((centre-pose[:2])@door.out) for centre in (door.mid,door.centre))
+        return depth-max(TAIL_CLEAR_M,math.hypot(L,B))
+
     def recovery_space(self,door,pose,scene):
         """Keep general recovery on the current side of the verified sill."""
-        from as2_agent.inspection.semantic85 import in_room
         if self.withdrawing or (self.sill_start and not self.index):
             return False
         if not self.index:
             # Before verification the entire room boundary is sealed in
             # planning_scene. A distant door lock need not disable recovery.
             return not approach_area(door,pose) and not sill_view(door,pose)
-        if (self.exiting or self.state!="OPEN" or not (self.anchor or {}).get("accepted")
-                or not door.lock or not in_room(self.data,pose)):
-            return False
-        # The verified entrance remains open in the route map. A free
-        # manoeuvre must not send a corner back through it. Work in the
-        # current rolling frame and check the shifted live plane as well.
-        depth=min(float((centre-pose[:2])@door.out) for centre in (door.mid,door.centre))
-        margin=depth-max(TAIL_CLEAR_M,math.hypot(L,B))
+        margin=self.indoor_margin(door,pose)
         if not margin>0:
             return False
         scene.recovery_plane85=(door.out@rot(pose[2]-scene.yaw),margin)
@@ -643,16 +886,20 @@ class MeetingVisit:
 
     def exit_turn(self,door,pose,blocked=False):
         """Pick up the indoor bearing once, beyond the surveyed door plane."""
-        from as2_agent.inspection.pose85 import ARRIVAL_RAD,CART_FACE_RADIUS_M
-        if self.index!=1 or not self.forward or (pose[:2]-door.mid)@door.out>=-TAIL_CLEAR_M:
+        from as2_agent.inspection.pose85 import ARRIVAL_RAD,CART_FACE_RADIUS_M,HOME_ADJUST_RADIUS_M
+        if self.index!=1 or self.indoor_margin(door,pose)<=0:
             return None
-        goal=self.data["stations"][ROOM[1]]
+        goal=self.stations[self.views[1]]
         delta=np.asarray(goal[:2])-pose[:2]
+        # A crossing bearing is useful only on the way in. Never re-arm it
+        # if an in-place camera turn later carries us away from the station.
+        distance=np.linalg.norm(delta)
+        if distance<=HOME_ADJUST_RADIUS_M:
+            self.exit_aligned=True
         if self.exit_aligned:
-            # Near the view, the forward braking probe may touch a wall.
-            # Try the final camera bearing once, without changing arrival
-            # distance or allowing a shorter braking probe.
-            if np.linalg.norm(delta)<=CART_FACE_RADIUS_M and (blocked or self.photo_alignment):
+            # A short forward approach can fail its braking check. Try the
+            # saved camera heading if it still points into the arrival area.
+            if distance<=CART_FACE_RADIUS_M and (blocked or self.photo_alignment):
                 angle=wrap(goal[2]-pose[2])
                 if abs(angle)>ARRIVAL_RAD and delta@rot(goal[2])[:,0]>0:
                     self.photo_alignment=True
@@ -674,15 +921,16 @@ class MeetingVisit:
                 self.state="NO_ANCHOR"
                 return None
             self.rolling_entry=rolling
-            if rolling or self.sill_start or self.realign or any(s.get("centre_state")=="BLOCKED" or
-                   s.get("entry85",{}).get("envelope_m")==NARROW_WIDTH for s in scans):
-                self.forward=scans[-1]["forward85"]
-        if self.index>=2:
+            line=crossing_line(scans)
+            if (rolling or self.sill_start or self.realign or "bend_m" in line or line["envelope_m"]==NARROW_WIDTH
+                    or any(s.get("centre_state")=="BLOCKED" for s in scans)):
+                self.forward=line
+        if self.index+1>=len(self.views):
             return None
         self.entries.append(entry)
         self.saved.extend(samples)
         self.index+=1
-        return np.asarray(self.data["stations"][self.station],float)
+        return np.asarray(self.stations[self.station],float)
 
     def route(self,pose,goal,fixed):
         """Only join the forward part of the surveyed entry. Recheck the join."""
@@ -691,19 +939,45 @@ class MeetingVisit:
             raise ValueError("本轮未确认入口")
         return self._join(pose,goal,fixed,self.index,self.forward)
 
+    def stopped_approach(self,door,pose,fixed):
+        """Preflight before committing the photos, opening the portal or changing goals."""
+        scans=list(self.scans.values())
+        if self.exiting or self.index or self.views!=MEETING_PATROL or not (self.anchor or {}).get("accepted") or not door or not door.lock:
+            return None
+        if classify(scans)=="OPEN":
+            try:
+                return self._join(pose,self.stations[self.views[1]],fixed,1,crossing_line(scans))
+            except ValueError:
+                for sample in scans:
+                    sample.update(state="BLOCKED",forward_check="JOIN_BLOCKED")
+                    sample.pop("forward85",None)
+        return None
+
     def checked_approach(self,pose,fixed):
         """Preflight the full route without opening the portal or saving photos."""
         from as2_agent.inspection.semantic85 import in_room
         if self.index or not (self.anchor or {}).get("accepted") or len(self.approach)!=3:
             return None
         scans=[self.scans[stamp] for *_,stamp in self.approach]
-        goal=self.data["stations"][ROOM[1]]
+        goal=self.stations[self.views[1]]
         if classify(scans)!="OPEN" or not in_room(self.data,goal):
             return None
-        return self._join(pose,goal,fixed,1,scans[-1]["forward85"])
+        return self._join(pose,goal,fixed,1,crossing_line(scans))
 
     def _join(self,pose,goal,fixed,index,forward):
         from as2_agent.mapping.passage99 import clear
+        if index==1 and forward and "bend_m" in forward:
+            from as2_agent.inspection.door_arc85 import inbound_path
+            door=DoorView(self.data["zones"]["MEETING"]["door"],self.data["stations"]["MEETING-C"])
+            candidate=inbound_path(door,np.asarray(pose),np.asarray(goal),forward["bend_m"])
+            if candidate is not None:
+                path,_=candidate
+                if clear(self.grid,self.lo,path,PASSAGE):
+                    return DoorRoute(path,fixed,1)
+            # A fresh replan after the bend must not steer back to the sill.
+            if (door.mid-np.asarray(pose[:2]))@door.out<forward["bend_m"]:
+                raise ValueError("入室弧线已失效")
+            forward=None
         # The leading point is the old camera stop. Never go back to it.
         path=self.path[1:-1] if index==1 else self.path[-2:]
         if index==1 and self.entry_plan is not None:
@@ -730,10 +1004,22 @@ class MeetingVisit:
         return DoorRoute(joined,fixed,exit_index,crossing)
 
     def result(self):
-        return dict(state=self.state,anchor=self.anchor,scans=list(self.scans.values()),
+        record={} if self.exiting else dict(views=list(self.views))
+        if not self.exiting and self.views==MEETING_PATROL:
+            record.update(indoor_goal=self.stations[self.views[1]],right_shift_m=RIGHT_SHIFT_M)
+        return dict(record,state=self.state,anchor=self.anchor,scans=list(self.scans.values()),
                     entries=self.entries.copy(),view=self.station,rolling_entry=self.rolling_entry,
                     realigned=self.realign,sill_start=self.sill_start,withdrawals=self.withdrawals.copy(),
                     retries=self.retries.copy())
+
+
+class ExitApproach(DoorRoute):
+    """The motion controller follows a moving lookahead on the sealed side."""
+    def ahead(self,index,pose,limit):
+        for i in range(index+1,len(self)):
+            if math.dist(pose[:2],self[i])>=min(.80,limit):
+                return i
+        return len(self)-1
 
 
 class MeetingExit(MeetingVisit):
@@ -741,34 +1027,66 @@ class MeetingExit(MeetingVisit):
     exiting=True
     beyond_m=EXIT_BEYOND_M
 
-    def __init__(self,template):
+    def __init__(self,template,selected=None):
         from as2_agent.inspection.semantic85 import in_room
-        from as2_agent.mapping.passage99 import clear
+        from as2_agent.inspection.door_arc85 import outdoor_goals
         self.data,self.grid,self.lo=template.data,template.grid,template.lo
         ends=self.data["zones"]["MEETING"]["door"]
-        normal=DoorView(ends,self.data["stations"]["MEETING-L"])
-        yaw=staging(normal)[2]
-        self.entry_plan=np.array([[*(normal.mid+d*normal.out),yaw] for d in (.60,0.,-self.beyond_m)])
-        if (not in_room(self.data,self.entry_plan[0]) or in_room(self.data,self.entry_plan[-1])
-                or not clear(self.grid,self.lo,self.entry_plan[0:1],PASSAGE)):
-            raise ValueError("门内复核点不可达")
-        self.door=DoorView(ends,self.entry_plan[0])
+        normal=DoorView(ends,self.data["stations"]["MEETING-R"])
+        self.goals={key:q for key,q in outdoor_goals(normal,self.grid,self.lo,self.beyond_m)
+                    if not in_room(self.data,q)}
+        if not self.goals:
+            raise ValueError("底图上未找到可用的门外目标")
+        self.select(selected if selected in self.goals else next(iter(self.goals)))
+
+    def select(self,key):
+        """A new target invalidates every previous scan and crossing proof."""
+        self.selected=key
+        self.entry_plan=self.goals[key][None,:].copy()
+        self.door=DoorView(self.data["zones"]["MEETING"]["door"],self.goals[key],exiting=True)
+        self.arc_review=None
         self.reset()
 
     @property
     def station(self):
-        return "EXIT_CROSSING" if self.index else "EXIT_STAGING"
+        return "EXIT_CROSSING" if self.index else "EXIT_APPROACH"
+
+    def goal_context(self,pose,final,live=None):
+        """Describe mapped approaches to one door. Never grant passage here."""
+        from as2_agent.inspection.door_arc85 import approach_arc
+        from as2_agent.mapping.passage99 import clear
+        pose=np.asarray(pose,float)
+        door=self.door
+        hits=None
+        if live is not None:
+            hits=live.relative(live.boundary())@rot(pose[2]).T+pose[:2]
+        candidates={}
+        for key,goal in self.goals.items():
+            arc=approach_arc(door,pose,goal)
+            if arc is None or not clear(self.grid,self.lo,np.vstack((pose,arc.path)),PASSAGE):
+                continue
+            first=wrap(arc.path[0,2]-pose[2])
+            record=dict(xy_m=goal[:2].round(3).tolist(),length_m=round(arc.length,3),
+                        initial_turn_deg=round(math.degrees(first),1),
+                        curvature=round(arc.curvature,3),
+                        remaining_straight_m=round(math.dist(goal[:2],final[:2]),3))
+            if hits is not None and len(hits):
+                record["nearest_boundary_to_axis_m"]=round(float(cKDTree(hits).query(arc.path[::5,:2])[0].min()),3)
+            candidates[key]=record
+        return dict(current=self.selected,pose_m_rad=pose.round(3).tolist(),
+                    door_xy_m=door.mid.round(3).tolist(),width_m=round(door.width,3),
+                    final_xy_m=list(final[:2]),candidates=candidates)
 
     def plan_approach(self,planner,pose,goal,fixed,**options):
-        """Allow a short 2 cm grid approach when coarse A* overstates a corner."""
+        """Preview an entire outbound curve. Keep the execution scene sealed."""
+        from as2_agent.inspection.door_arc85 import approach_arc
         from as2_agent.mapping.passage99 import clear
-        from as2_agent.inspection.semantic85 import in_room
-        delta=np.asarray(goal[:2])-pose[:2]
-        yaw=math.atan2(*delta[::-1])
-        path=np.array([pose,[*pose[:2],yaw],[*goal[:2],yaw],goal])
-        if (not options and np.linalg.norm(delta)<=1.5 and clear(self.grid,self.lo,path,PASSAGE)
-                and all(in_room(self.data,q) for q in np.linspace(pose,goal,50))):
-            return DoorRoute(path[[0,-1]],fixed)
+        if not np.array_equal(goal,self.entry_plan[0]):
+            raise ValueError("出门目标与已选路线不一致")
+        arc=approach_arc(self.door,np.asarray(pose),np.asarray(goal))
+        if (arc is not None and not options
+                and clear(self.grid,self.lo,np.vstack((pose,arc.path)),PASSAGE)):
+            return ExitApproach(arc.path,fixed)
         return planner(pose,list(goal),**options)
 
     def run_in(self,door,pose):
@@ -782,7 +1100,15 @@ class MeetingExit(MeetingVisit):
                 or not (self.anchor or {}).get("accepted")):
             return None
         stamps=[s["stamp_ns"] for s in scans]
-        line=scans[-1]["forward85"]
+        line=crossing_line(scans)
+        if any("curvature" in s["forward85"] for s in scans):
+            if ("curvature" not in line or any(
+                    "curvature" not in s["forward85"]
+                    or abs(s["forward85"]["curvature"]-line["curvature"])>1.e-6
+                    or math.dist(s["forward85"]["sill"],line["sill"])>.04
+                    or s["frame_source"] not in ("LIVE","ANCHOR") for s in scans)):
+                self.state="EXIT_UNVERIFIED"
+                return None
         end=np.array(line["end"],float)
         if (max(np.diff(stamps))>500_000_000 or any(s.get("panel") for s in scans)
                 or in_room(self.data,end) or (end[:2]-self.door.mid)@self.door.out>-.70):
@@ -797,6 +1123,7 @@ class MeetingExit(MeetingVisit):
     def route(self,pose,goal,fixed):
         from as2_agent.mapping.passage99 import clear
         if (self.state!="OPEN" or not self.index or not self.forward
+                or "curvature" in self.forward
                 or not np.array_equal(goal,self.forward["end"])
                 or not clear(self.grid,self.lo,[pose,goal],self.forward["envelope_m"])):
             raise ValueError("出门路线未通过")
@@ -813,7 +1140,13 @@ def arrival(batch,info,data):
     from as2_agent.inspection.semantic85 import in_room
     room=info["room85"]
     entered=room.get("state")=="OPEN"
-    sites=ROOM if entered else ROOM[:1]
+    views=room.get("views",list(ROOM))
+    if views not in (list(ROOM),list(MEETING_PATROL)):
+        return None
+    patrol=views==list(MEETING_PATROL)
+    if patrol and entered and room.get("indoor_goal")!=right_photo_pose(data):
+        return None
+    sites=views if entered else views[:1]
     entries=[*room.get("entries",[]),info.get("station_entry_m")]
     expected_outcome="OBSERVED" if entered else "EXTERIOR_ONLY"
     if (info.get("outcome")!=expected_outcome or info.get("station")!=ROOM[0]
@@ -863,7 +1196,7 @@ def arrival(batch,info,data):
             if abs(errors[1])>EXTERIOR_VIEW_RAD:
                 return None
         else:
-            goal=data["stations"][view]
+            goal=right_photo_pose(data) if patrol else data["stations"][view]
             radius=arrival_radius(ROOM[0],entries[i//3],atlas=True)
             errors=station_error(pose,goal)
             if errors[0]>radius or abs(errors[1])>ARRIVAL_RAD:
@@ -873,7 +1206,9 @@ def arrival(batch,info,data):
 
 def describe(item,room):
     state=room["state"]
-    note={"OPEN":"前方通行检查通过，已进入会议室并在室内两个方向取景","CLOSED":"雷达检测到横贯门洞的门板，未进入",
+    opened=("前方通行检查通过，已在门外和室内右侧取景"
+            if room.get("views")==list(MEETING_PATROL) else "前方通行检查通过，已进入会议室并在室内两个方向取景")
+    note={"OPEN":opened,"CLOSED":"雷达检测到横贯门洞的门板，未进入",
           "BLOCKED":"门口通道受阻，未进入","INSUFFICIENT_LIDAR":"雷达未能确认前方路线可通行",
           "NO_ANCHOR":"门口位置尚未核实"}.get(state,"门口待复核")
     if state=="BLOCKED" and any(s.get("entry85",{}).get("status")=="TOO_NARROW"

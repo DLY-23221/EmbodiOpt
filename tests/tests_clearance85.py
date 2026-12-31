@@ -98,6 +98,30 @@ class StructuralEdges(unittest.TestCase):
         self.group["cells"].remove([10,0])
         self.assertNotIn((10,-3),candidates())
 
+    def test_dense_mapped_tip_needs_three_same_height_scans_and_all_endpoints(self):
+        from as2_agent.navigation.grid50 import Map
+        from types import SimpleNamespace
+        empty=np.empty((0,2))
+        for case in ("verified","no_atlas","one_obscured","gap","hit"):
+            grid=Map()
+            for i in range(1,5):
+                pts=([[500,0,0,400,1]]*22 if i==1 else [[1100,0,0,400,1],[1050,0,0,400,1]])
+                if i==1 and case=="one_obscured":
+                    pts[-1]=[500,0,0,460,1]
+                if i==3 and case=="hit":
+                    pts.append([500,0,0,400,1])
+                diag=dict(evidence19=dict(clusters=[self.group] if i==1 else [],range64={}),
+                          registered=True,scan_ns=i*100000000,plane=[0.,0.,-.4])
+                if case=="gap" and i==3:diag["scan_ns"]+=80000000
+                w=SimpleNamespace(diag=diag,points64=np.array(pts),
+                    scan64=dict(origin=np.zeros((len(pts),3)),ring=np.arange(len(pts))))
+                hits=np.array([[.5,0.]]) if i==1 else empty
+                edge={(10,0)} if case!="no_atlas" else set()
+                scene=grid.update(np.zeros(3),i*.1,hits,empty,hits,ray_world=w,atlas_edges=edge)
+                self.assertEqual(scene.occ[M+10,M],case!="verified" or i<4,case)
+                if i==1 and case=="verified":
+                    self.assertEqual(diag["evidence19"]["range64"]["atlas_tracked85"],1)
+
     def test_only_independent_same_height_rays_can_retire_a_previous_wall_extension(self):
         from as2_agent.navigation.grid50 import Map
         from types import SimpleNamespace
@@ -125,7 +149,7 @@ class StructuralEdges(unittest.TestCase):
 
 
 class StationRearExtent(unittest.TestCase):
-    def check(self,xy,*,rows=11,kind="station",obstacle=None):
+    def check(self,xy,*,rows=11,kind="station",obstacle=None,native=None):
         from as2_agent.following.trail58 import Trail
         from as2_agent.inspection.semantic85 import project_fixed
         from as2_agent.navigation.recovery57 import linear_exit,straight
@@ -143,7 +167,10 @@ class StationRearExtent(unittest.TestCase):
                mission78=dict(kind=kind),strips57=dict(rear=dict(raw_ok58=True,stamp58=123)),
                path=dict(registered=True,map47=dict(epoch=1),scan_ns=123,
                          odom30=[0.,0.,0.],evidence19=dict(clusters=[])))
-        ok=Trail().check(r,s,None)
+        if native is not None:
+            s.native85=(np.empty((0,2)),np.array([native]),.02)
+        self.trail,self.row,self.scene=Trail(),r,s
+        ok=self.trail.check(r,s,None)
         self.audit=r["rear58"]
         if ok:
             s.rear=s.exit57=True
@@ -154,14 +181,100 @@ class StationRearExtent(unittest.TestCase):
         self.assertTrue(self.check([-.7482,.2548]),self.audit)
         self.assertAlmostEqual(self.audit["required_m"],.17)
         self.assertAlmostEqual(self.audit["limit_m"],.15)
-        self.assertFalse(self.check([-.7482,.2548],rows=15))
-        self.assertEqual(self.audit["reason"],"MAP_OCCUPIED")
+        self.assertTrue(self.check([-.7482,.2548],rows=15),self.audit)
+        self.assertAlmostEqual(self.audit["required_m"],.22)
+        self.assertAlmostEqual(self.audit["limit_m"],.20)
         self.assertFalse(self.check([-.7482,.2548],kind="approach"))
 
+    def test_exit_staging_tries_shorter_braking_strips_before_binding(self):
+        # HOME, after stopping in the room. Online ground covers all 66 cells.
+        for x,probe,length in ((-.6923,.17,.15),(-.62,.12,.10),(-.57,.07,.05)):
+            with self.subTest(x=x):
+                self.assertTrue(self.check([x,.269],rows=13),self.audit)
+                self.assertEqual((self.scene.probe58,self.scene.trail_limit58),(probe,length))
+                self.assertEqual(self.trail.segment[1]["required_m"],probe)
+                self.assertNotIn("blocked_by",self.audit)
+                checks=self.audit["retreat_checks85"]
+                self.assertEqual([v["probe_m"] for v in checks],
+                                 [v for v in (.22,.17,.12,.07) if v>=probe])
+                self.assertEqual(checks[0]["blocked_by"],"ATLAS")
+                self.assertEqual(checks[-1]["status"],"CLEAR")
+
+    def test_shorter_strip_rechecks_floor_edges_and_reuses_stamped_handoff(self):
+        from as2_agent.following.trail58 import PROBE85
+        self.assertTrue(self.check([-.6923,.269],rows=13))
+        s=self.scene
+        s.history63["rear"]=[(x,y) for x,y in s.history63["rear"]
+                             if abs(x+12)>1 or abs(y)>1]
+        s.history63["rear_brake63"]=[[-14,0]]
+        # The isolated hole at x=-12 is on the edge of a 17 cm probe.
+        self.assertTrue(self.trail.check(self.row,s,None))
+        self.assertEqual(s.trail_limit58,.10)
+        self.assertEqual(self.row["rear58"]["options58"][0],dict(need=.17,map=False))
+        calls=[]
+        measured=PROBE85[PROBE85[:,0]>=-13]
+        info=dict(supported=True,known=len(measured),measured=measured,
+                  epoch=1,stamp=123,probe_m=.22)
+        s.rear_floor85=lambda: calls.append(1) or info
+        self.assertTrue(self.trail.check(self.row,s,None))
+        self.assertEqual(calls,[1])
+        self.assertEqual(self.row["rear58"]["floor_source85"],"ATLAS_RECENT")
+        self.assertEqual(s.trail_limit58,.15)
+        info["stamp"]=122
+        self.assertTrue(self.trail.check(self.row,s,None))
+        self.assertNotIn("floor_source85",self.row["rear58"])
+        self.assertEqual(s.trail_limit58,.10)
+
+    def test_invalid_stopping_distance_never_gets_a_segment(self):
+        with patch("as2_agent.following.trail58.reverse_vx",return_value=-.45):
+            self.assertFalse(self.check([-1.,0.],rows=13))
+        self.assertEqual(self.audit["reason"],"BRAKE_VETO")
+        self.assertIsNone(self.trail.segment)
+
+    def test_full_braking_strip_includes_outer_atlas_cell_corner(self):
+        self.assertTrue(self.check([-.78,.269],rows=15),self.audit)
+        self.assertEqual(self.audit["required_m"],.22)
+        self.assertEqual(self.audit["limit_m"],.20)
+        self.assertEqual(self.audit["retreat_checks85"][0]["status"],"MAP_OCCUPIED")
+
+    def test_swept_native_cell_also_triggers_shorter_probe(self):
+        self.assertTrue(self.check([-1.,0.],rows=13,native=[-.61,0.]),self.audit)
+        self.assertEqual(self.audit["retreat_checks85"][0]["status"],"SWEEP_VETO")
+        self.assertEqual(self.scene.trail_limit58,.15)
+
+    def test_running_leg_cannot_switch_to_shorter_strip(self):
+        from as2_agent.navigation.nav50 import Retreat
+        self.assertTrue(self.check([-1.,0.],rows=13))
+        back=Retreat(np.zeros(2),np.array([-1.,0.]),.2,0.,"NO_ROUTE",10)
+        self.scene.atlas85[1][0]=[-.6923,.269]
+        self.row["seq"]+=1
+        self.assertFalse(self.trail.check(self.row,self.scene,back))
+        self.assertEqual(self.row["rear58"]["reason"],"MAP_OCCUPIED")
+        self.assertTrue(self.row["rear58"]["locked63"])
+        self.assertEqual(self.trail.segment[1]["required_m"],.22)
+
+    def test_locked_strip_tracks_endpoint_and_includes_measured_stop(self):
+        from as2_agent.navigation.nav50 import Retreat
+        self.assertTrue(self.check([-.6923,.269],rows=13))
+        back=Retreat(np.zeros(2),np.array([-1.,0.]),.15,0.,"NO_ROUTE",10)
+        self.scene.atlas85[1][0]=[-.5923,.269]
+        self.row["path"]["odom30"]=[-.10,0.,0.]
+        self.row["seq"]+=1
+        self.scene.reverse_stop85=.05
+        self.assertTrue(self.trail.check(self.row,self.scene,back),self.row["rear58"])
+        self.assertAlmostEqual(self.scene.probe58,.07)
+        self.assertEqual(self.row["rear58"]["required_m"],.17)
+        self.assertTrue(self.row["rear58"]["locked63"])
+        # At the same position, a longer measured stopping path must veto.
+        self.scene.reverse_stop85=.15
+        self.assertFalse(self.trail.check(self.row,self.scene,back))
+        self.assertEqual(self.row["rear58"]["blocked_by"],"ATLAS")
+
     def test_short_retreat_still_checks_cell_edges_and_live_rear(self):
-        for x in (-.57,-.62):
-            self.assertFalse(self.check([x,0.]))
-            self.assertEqual(self.audit["blocked_by"],"ATLAS")
+        self.assertFalse(self.check([-.56,0.],rows=13))
+        self.assertEqual(self.audit["blocked_by"],"ATLAS")
+        self.assertIsNone(self.trail.segment)
+        self.assertEqual(len(self.audit["retreat_checks85"]),4)
         for obstacle in ("rolling","occ","weak","drops"):
             self.assertFalse(self.check([-.7482,.2548],obstacle=obstacle))
         self.assertFalse(self.check([-.7482,.2548],rows=0))
@@ -816,6 +929,64 @@ class FaceStation(_VisitFixture, unittest.TestCase):
     # Clear when stationary, but a left turn swings the nose into this cell.
     corner = [.40,.25]
 
+    def test_return_run_in_precedes_radius_and_keeps_real_goal(self):
+        # c838df approached the arrow almost head on. A centre-only route
+        # left 136 degrees to turn after the first entry.
+        self.m.label="HOME"
+        goal=np.array([2.1,0.,np.pi])
+        self.point_mode(goal)
+        route=StationRoute([[0.,0.],goal[:2]],np.full((151,151),1.),np.array([-75,-75]))
+        self.m.planner.side_effect=lambda *_:route
+        h,step=self.point_actuator()
+        stages=[]
+        first=None
+        for _ in range(450):
+            step()
+            d=h.row["seek57"]
+            if "run_in85" in d:
+                stages.append(d["run_in85"]["via"])
+                np.testing.assert_allclose(self.m.point_visit.destination,goal[:2])
+                np.testing.assert_allclose(self.m.point_visit.remaining[-1],
+                    (goal[:2]-self.m.last_pose[:2])@rot(self.m.last_pose[2]),atol=.001)
+            if self.m.entry_m is not None and first is None:
+                first=abs(d["heading85"])
+            if self.m.outcome:break
+        self.assertTrue(stages)
+        np.testing.assert_allclose(stages,np.tile(stages[0],(len(stages),1)))
+        self.assertGreater(stages[0][0],goal[0])
+        self.assertEqual(self.m.outcome,"RETURNED")
+        self.assertLess(first,np.pi/2)
+
+    def test_equipment_run_in_yields_to_new_lidar_hit(self):
+        self.m.label="ROBOT-C"
+        self.point_mode([2.,0.,np.pi])
+        route=StationRoute([[0.,0.],[2.,0.]],np.full((151,151),1.),np.array([-75,-75]))
+        self.m.planner.side_effect=lambda *_:route
+        h,step=self.point_actuator()
+        for _ in range(15):step()
+        self.assertIn("run_in85",h.row["seek57"])
+        via=h.row["seek57"]["run_in85"]["via"]
+        step(np.asarray(via)*.78)
+        self.assertNotIn("run_in85",h.row["seek57"])
+        self.assertIsNone(self.m.entry_m)
+
+    def test_run_in_never_cuts_unknown_floor_or_overrides_direct_aligned_visit(self):
+        from as2_agent.inspection.rolling85 import StationApproach
+        origin=np.zeros(2)
+        goal=np.array([2.,0.])
+        room=np.full((151,151),1.)
+        route=StationRoute([origin,goal],room,np.array([-75,-75]))
+        guide=StationApproach()
+        self.assertIsNone(guide.guide(route,origin,goal,0.,room))
+        room[122:,:]=0.  # Direct to the centre is legal, behind the centre is unknown.
+        self.assertTrue(route.clear_chord(origin,goal))
+        self.assertIsNone(guide.guide(route,origin,goal,np.pi,room))
+        room[122:,:]=1.
+        via=guide.guide(route,origin,goal,np.pi,room)
+        self.assertIsNotNone(via)
+        self.assertIsNone(guide.guide(route,via,goal,np.pi,room))
+        self.assertIsNone(guide.guide(route,origin,goal,np.pi,room))
+
     def test_turns_to_visible_meeting_door_before_old_stop(self):
         from as2_agent.inspection.doorway85 import DoorView
         self.m.label="MEETING-C"
@@ -886,6 +1057,33 @@ class FaceStation(_VisitFixture, unittest.TestCase):
         self.assertEqual(len(legs),2)
         self.assertEqual(self.m.outcome,"OBSERVED")
 
+    def test_adaptive_retreat_reaches_original_short_endpoint_before_replan(self):
+        for rear,goal in ((.57,.05),(.62,.10),(.67,.15),(.6923,.15),(.72,.20),(.78,.20)):
+            with self.subTest(rear=rear):
+                self._check_retreat_endpoint(rear,goal)
+
+    def _check_retreat_endpoint(self,rear,goal):
+        self.m.label="MEETING-C"
+        self.point_mode([0.,0.,1.3])
+        self.m.turn_recovery.fixed=np.array([[.20,.25],[-rear,.269]])
+        h,step=self.point_actuator()
+        h.guard.side63=False
+        legs=set()
+        for _ in range(50):
+            p=step([.20,.25])
+            if p.get("valid") and p["action57"]=="BACKUP":
+                proof=p["proof57"]
+                legs.add(proof["leg_seq"])
+                self.assertAlmostEqual(proof["trail58"]["required_m"],goal+.02)
+                self.assertLessEqual(proof["remaining"],goal)
+                self.assertLessEqual(p["reach"],goal+.0200001)
+            if self.m.phase=="STATION_REPLAN":
+                break
+        self.assertEqual(len(legs),1)
+        self.assertAlmostEqual(h.xy[0],-goal,delta=.012)
+        self.assertEqual(self.m.phase,"STATION_REPLAN")
+        self.assertIsNone(self.m.turn_recovery.retreat)
+
     def test_second_step_requires_another_rear_check(self):
         self.m.label="MEETING-C"
         self.point_mode([0.,0.,1.3])
@@ -897,10 +1095,17 @@ class FaceStation(_VisitFixture, unittest.TestCase):
             if self.m.phase=="STATION_REPLAN":
                 break
         self.assertAlmostEqual(h.xy[0],-.20,delta=.012)
-        self.m.turn_recovery.fixed=np.array([[.20,.25],[-.85,0.]])
+        # The centre is now 20 cm back. Even 5 cm must be vetoed at 55 cm.
+        self.m.turn_recovery.fixed=np.array([[.20,.25],[-.75,0.]])
         for _ in range(15):
             self.assertFalse(step([.20,.25])["valid"])
         self.assertEqual(h.row["seek57"]["turn_recovery85"]["checks"]["BACKUP"],"MAP_OCCUPIED")
+        # At 65 cm only a 10 cm step can be issued, with a new segment proof.
+        self.m.turn_recovery.fixed=np.array([[.20,.25],[-.85,0.]])
+        p=step([.20,.25])
+        self.assertTrue(p["valid"])
+        self.assertEqual(p["proof57"]["remaining"],.10)
+        self.assertEqual(p["proof57"]["leg_seq"],h.row["seq"])
 
     def test_no_future_pivot_needed_to_escape_a_front_obstruction(self):
         from as2_agent.inspection.semantic85 import project_fixed
@@ -1012,7 +1217,8 @@ class FaceStation(_VisitFixture, unittest.TestCase):
         self.assertLess(h.xy[0],-.02)
         # A new atlas obstacle must stop the current leg. Its later absence
         # requires a fresh check, including distance moved while stopping.
-        self.m.turn_recovery.fixed=np.array([[-.60,-.12]])
+        # Leave less than the shortest stopping strip after the initial travel.
+        self.m.turn_recovery.fixed=np.array([[-.58,-.12]])
         for _ in range(7):
             self.assertFalse(step(corner)["valid"])
             self.assertFalse(any(h.guard.last))
@@ -1060,8 +1266,8 @@ class FaceStation(_VisitFixture, unittest.TestCase):
         self.assertEqual([k for k,_ in legs],['SIDESTEP','BACKUP'])
         self.assertEqual(self.m.outcome,'OBSERVED')
 
-    def drift_from_home(self,goal=(-.29,.015,.40),offset=(.12,0.)):
-        self.m.label="HOME"
+    def drift_from_home(self,goal=(-.29,.015,.40),offset=(.12,0.),*,label="HOME"):
+        self.m.label=label
         self.point_mode(goal)
         self.m.turn_recovery.fixed=np.empty((0,2))
         h,feed=self.point_actuator()
@@ -1098,6 +1304,67 @@ class FaceStation(_VisitFixture, unittest.TestCase):
         self.assertEqual(self.m.outcome,"RETURNED")
         self.assertAlmostEqual(self.m.entry_m,np.hypot(.29,.015))
         self.assertLessEqual(np.linalg.norm(h.xy-[-.29,.015]),.4)
+        self.m.planner.assert_not_called()
+
+    def test_second_drift_after_progress_can_start_a_fresh_verified_leg(self):
+        h,step=self.drift_from_home((-.29,.015,.83))
+        h.guard.side63=False
+        turns=0
+        legs=set()
+        for _ in range(190):
+            p=step()
+            if h.guard.last[0]<0:
+                self.assertTrue(p["proof57"]["trail58"])
+                legs.add(p["proof57"]["leg_seq"])
+            if len(legs)==1 and h.guard.last[2] and turns<19:
+                turns+=1
+                if turns>9:
+                    h.xy+=rot(h.yaw)[:,0]*.0135
+            if self.m.outcome:break
+        self.assertEqual(len(legs),2)
+        self.assertEqual(self.m.outcome,"RETURNED")
+        self.m.planner.assert_not_called()
+
+    def test_recheck_requires_reentry_and_heading_progress_and_remains_bounded(self):
+        from as2_agent.inspection.turn_recovery85 import TurnRecovery,MAX_RECENTER_REPEATS
+        recovery=TurnRecovery(None)
+        start=np.zeros(3)
+        dock=np.array([-.42,0.])
+        for i in range(MAX_RECENTER_REPEATS+1):
+            recovery.used.update(("BACKUP","SIDESTEP"))
+            recovery.correction=("BACKUP",start,dock,.71)
+            recovery.recheck_adjustment(np.array([0.,0.,.25]),.46,{})
+            self.assertIn("BACKUP",recovery.used)
+            recovery.note_reentry(np.array([-.10,0.,0.]))
+            for yaw,angle in ((.01,.46),(.25,.70),(-.25,.46)):
+                recovery.recheck_adjustment(np.array([0.,0.,yaw]),angle,{})
+                self.assertIn("BACKUP",recovery.used)
+            recovery.recheck_adjustment(np.array([0.,0.,.25]),.46,{})
+            self.assertIn("SIDESTEP",recovery.used)
+            self.assertEqual("BACKUP" in recovery.used,i==MAX_RECENTER_REPEATS)
+
+    def test_close_heading_with_no_verified_reverse_does_not_pivot_away(self):
+        h,step=self.drift_from_home()
+        h.guard.reverse57=h.guard.side63=False
+        for _ in range(14):
+            step()
+            self.assertFalse(any(h.guard.last))
+            if self.m.outcome:break
+        self.assertEqual(self.m.outcome,"HOME_ADJUST_BLOCKED")
+        self.m.planner.assert_not_called()
+
+    def test_equipment_recenter_keeps_photo_and_sweep_requirements(self):
+        h,step=self.drift_from_home((-.29,.015,.62),label="EXT-A-C")
+        backed=False
+        for _ in range(120):
+            p=step()
+            if h.guard.last[0]<0:
+                self.assertTrue(p["proof57"]["trail58"])
+                backed=True
+            if self.m.outcome:break
+        self.assertTrue(backed)
+        self.assertEqual(self.m.outcome,"OBSERVED")
+        self.assertEqual(len(self.m.samples),3)
         self.m.planner.assert_not_called()
 
     def test_home_overshoot_selects_verified_side_when_goal_is_lateral(self):
@@ -1282,7 +1549,7 @@ class FaceStation(_VisitFixture, unittest.TestCase):
 
     def test_no_recovery_through_atlas_or_unverified_side(self):
         self.point_mode([.15,0.,1.3])
-        self.m.turn_recovery.fixed=np.array([[-.58,-.20]])
+        self.m.turn_recovery.fixed=np.array([[-.55,-.20]])
         h,step=self.point_actuator()
         def unseen(row, world):
             h.recovery_scan(row,world)
@@ -1295,6 +1562,12 @@ class FaceStation(_VisitFixture, unittest.TestCase):
         self.assertIsNone(self.m.outcome)
         self.assertEqual(self.m.phase,'TURN_BLOCKED')
         self.assertFalse(any(h.guard.last))
+        # The missing right scan must not authorize a sidestep. Once a short
+        # reverse fits, the controller can choose that verified action alone.
+        self.m.turn_recovery.fixed=np.array([[-.58,-.20]])
+        p=step(self.corner,configure=unseen)
+        self.assertEqual(p["action57"],"BACKUP")
+        self.assertEqual(p["proof57"]["remaining"],.05)
 
     def test_escape_never_chases_a_point_outside_the_station(self):
         self.point_mode([.29,0.,1.3])
@@ -1409,6 +1682,80 @@ class SideHeight(unittest.TestCase):
         self.assertEqual(sides["left"]["drop_points"],1)
         for key in ("front","rear","left"):
             self.assertFalse(sides[key]["raw_ok58"])
+
+    def escape_fixture(self):
+        from as2_agent.navigation.side63 import SideStep
+        from as2_agent.navigation.grid50 import Scene,N,M
+        occ=np.zeros((N,N),bool)
+        occ[M+9,M]=True
+        s=Scene(occ,np.ones_like(occ))
+        s.floor63=np.ones((2*MID+1,2*MID+1),bool)
+        s.advised_side85=True
+        side=SideStep()
+        def tick(n, *, veto=False, ack=None, request="LEFT", y=0.):
+            s.departure85=request
+            s.live_grid62=dict(occ=[[8 if veto else 9,0]],weak=[],drops=[])
+            strips={key:dict(sign=k,raw_ok58=True,stamp58=n,points=5)
+                    for key,k in (("left",1),("right",-1))}
+            r=dict(seq=n,t_s=n*.1,stamp_ns=n,gap_ms=0,side63=True,identity_check="LOST",state="LOST",
+                   path=dict(registered=True,scan_ns=n,map47=dict(epoch=1),twist=[0.]*3,evidence19=dict(clusters=[])),
+                   mission78=dict(kind="station",confirmed=True,obstacle_source="LIDAR",lidar85=dict(stamp=n)),
+                   strips57=strips,side_ack63=ack)
+            plan=dict(mode="START_OVERLAP",person=[1.,0.])
+            side.consider(r,s,plan,np.array([0.,y,0.]),(7,None,1),0.,approach=True,point_goal=True)
+            return plan
+        return side,tick
+
+    def test_unacknowledged_starts_do_not_exhaust_the_opposite_direction(self):
+        side,tick=self.escape_fixture()
+        for n in (1,4,7):
+            self.assertEqual(tick(n)["mode"],"PREPARE_SIDE")
+            self.assertEqual(tick(n+1)["mode"],"SIDESTEP")
+            self.assertEqual(tick(n+2,veto=True)["mode"],"SIDE_REPLAN")
+        self.assertEqual(side.trial.attempts,0)
+        self.assertEqual(tick(10)["side63"]["checks"]["left"],"NO_START_LIMIT")
+        self.assertEqual(tick(11,request="RIGHT")["mode"],"PREPARE_SIDE")
+
+    def test_retry_limits_belong_to_one_direction_and_one_acknowledged_leg(self):
+        side,tick=self.escape_fixture()
+        for n in (1,5,9):
+            self.assertEqual(tick(n)["mode"],"PREPARE_SIDE")
+            self.assertEqual(tick(n+1,ack=[8,n])["mode"],"SIDESTEP")
+            self.assertEqual(side.trial.attempts,(n-1)//4)
+            self.assertEqual(tick(n+2,ack=[7,n])["mode"],"SIDESTEP")
+            self.assertEqual(tick(n+3,ack=[7,n],veto=True)["mode"],"SIDE_REPLAN")
+            self.assertEqual(side.trial.attempts,(n-1)//4+1)
+        self.assertEqual(tick(13)["side63"]["reason"],"RETRY_LIMIT")
+        self.assertEqual(tick(14,request="RIGHT",y=.02)["side63"]["reason"],"WRONG_DIRECTION")
+        right=tick(15,request="RIGHT")
+        self.assertEqual((right["mode"],right["side63"]["sign"]),("PREPARE_SIDE",-1))
+        self.assertEqual(tick(16,request="RIGHT",ack=[7,9])["side63"]["attempts"],0)
+
+    def test_sidestep_checks_full_cells_in_the_direction_of_motion(self):
+        from as2_agent.navigation.side63 import side_strip
+        from as2_agent.navigation.tune63 import SIDE_SPEED
+        s=scene([])
+        s.floor63=np.ones((2*MID+1,2*MID+1),bool)
+        row=dict(strips57=self.scan([[0.,.30,0.],[0.,-.30,0.]]),
+                 path=dict(scan_ns=234,map47=dict(epoch=1),evidence19=dict(clusters=[])))
+        def checks(x,y,source):
+            grid=s.live_grid62=dict(occ=[],weak=[],drops=[])
+            row["path"]["evidence19"]["clusters"]=[]
+            if source=="clusters":
+                row["path"]["evidence19"]["clusters"]=[dict(cells=[[x,y]])]
+            else:
+                grid[source]=[[x,y]]
+            return [side_strip(row,s,side,[0.,side*SIDE_SPEED,0.])[1] for side in (1,-1)]
+        for source in ("occ","weak","drops","clusters"):
+            veto="SIDE_CLUSTER" if source=="clusters" else "SIDE_OCCUPIED"
+            with self.subTest(source=source):
+                for sign in (1,-1):
+                    self.assertEqual(checks(9*sign,0,source),["CLEAR","CLEAR"])
+                    self.assertEqual(checks(8*sign,0,source),[veto,veto])
+                # The 5 cm square at y=.35 reaches into the .21+.12 swept band.
+                self.assertEqual(checks(8,7,source),[veto,"CLEAR"])
+                self.assertEqual(checks(-8,-7,source),["CLEAR",veto])
+                self.assertEqual(checks(0,8,source),["CLEAR","CLEAR"])
 
     def test_overhead_and_low_returns_do_not_override_map_or_missing_ground(self):
         from as2_agent.navigation.side63 import side_strip

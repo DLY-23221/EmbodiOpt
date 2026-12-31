@@ -111,6 +111,17 @@ class MemoryTests(unittest.TestCase):
         marker.write_text('{"pose":[1,2,0]}')
         self.assertEqual(self.memory.recall(self.atlas, "HOME")["visits"], 0)
 
+    def test_direction_review_is_distinct_from_a_verified_and_measured_step(self):
+        from as2_agent.agent.memory import detour_events, _feedback
+        req=dict(status="REQUESTED",pose_m_rad=[1.,2.,0.],options={},recheck=["SHIFT_RIGHT"])
+        veto=dict(status="REJECTED_BY_SCAN",choice="SHIFT_RIGHT",reason="SIDE_GROUND")
+        done=dict(status="FEEDBACK",choice="SHIFT_RIGHT",reason="REACHED")
+        self.assertEqual(list(_feedback([req,veto,done])),[])
+        self.assertEqual(detour_events([req,veto],"abc")[0]["review"],"REJECTED_BY_SCAN")
+        yes=dict(status="SELECTED",choice="SHIFT_RIGHT",verified=dict(leg_m=.08))
+        self.assertEqual(list(_feedback([req,yes,done])),[[[1.,2.,0.],"SHIFT_RIGHT","REACHED"]])
+        self.assertEqual(detour_events([req,yes,done],"abc")[0]["feedback"],"REACHED")
+
     def test_only_linked_feedback_in_same_pose_and_heading_reaches_local_model(self):
         from as2_agent.agent.memory import nearby
         advice = [dict(status="FEEDBACK", choice="RIGHT", reason="REACHED"),

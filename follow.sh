@@ -61,7 +61,7 @@ fi
 export OPENVINO_TELEMETRY_OPTOUT=1 YOLO_OFFLINE=true YOLO_AUTOINSTALL=False
 case "${1:-}" in
     --preview|--live|--check|--bench|--replay|--simulate)
-        bash scripts/build_linkage.sh || echo '本机加速模块未全部编译成功，缺失部分使用 SciPy。' >&2 ;;
+        bash scripts/build_linkage.sh || echo '本机加速模块未全部编译成功，缺失部分使用 NumPy 或 SciPy。' >&2 ;;
 esac
 case "${1:-}" in
     --agent) shift; exec "$py" src/as2_agent/agent/runner.py "$@" ;;
@@ -95,10 +95,12 @@ case "${1:-}" in
         "$py" tests/tests_clearance85.py
         "$py" tests/tests_meeting85.py
         export PYTHONPATH="$PWD/src:$PWD/core:$PWD"
+        "$py" tests/test_door_planning.py
         "$py" tests/test_meeting_vision.py
         "$py" tests/test_motion_replay.py
         "$py" tests/test_continuous85.py
         "$py" tests/test_rolling_search.py
+        "$py" tests/test_swept_cells.py
         "$py" tests/test_task_loop.py
         "$py" tests/test_direct_input.py
         "$py" tests/test_mapping99.py

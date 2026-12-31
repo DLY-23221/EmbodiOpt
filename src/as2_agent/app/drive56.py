@@ -371,6 +371,7 @@ class Guard:
         self.reverse57 = allow_reverse and auto_follow
         self.side63 = bool(allow_sidestep and auto_follow and not brake_test)
         self.failed_side = None
+        self.side_ack63 = None
         self.retrace58 = bool(self.reverse57 and rear_trail)
         self.step57 = search_step and auto_search and auto_follow
         self.walk57 = None
@@ -1336,6 +1337,22 @@ class Guard:
         job = (p["task"], "BACKUP", p["proof57"]["leg_seq"])
         return self.last[0] < 0 and self.walk57 is not None and self.walk57[0] == job
 
+    def stopped_for85(self, now):
+        """Acknowledge a terminal hold, never a grant to move or a fresh plan."""
+        p = self.frame
+        if (not p or p.get("why") not in ("OBSERVED", "EXTERIOR_ONLY", "DEFERRED")
+                or self.auto_task is None or p.get("task") != self.auto_task
+                or p.get("valid") is not False or p.get("cmd") != list(ZERO)
+                or self.active or self.session is not None or self.pending is not None
+                or self.need_stop or self.last != ZERO or self.verify is not None
+                or self.stop_retry_at is not None or self.fault or self.wait_reason45 in RPC_WAITS
+                or not self.service or self.service.block()
+                or check_state(self.feedback, now) != "OK" or not quiet(self.feedback)):
+            return None
+        # The terminal frame stays frozen while the parent chooses a station.
+        # Keep checking live feedback without consuming or clearing wait34.
+        return p["why"]
+
     def reason(self):
         if self.fault:
             return self.fault
@@ -1792,6 +1809,9 @@ class Guard:
             if p["proof57"].get("trail58"):
                 self.started_reverse63 = reverse_binding(p)
         elif (x or y or w) and p.get("action57") != "BACKUP":
+            if y and p.get("action57") == "SIDESTEP":
+                # Persist across braking so the planner also sees short legs.
+                self.side_ack63 = [p["task"], p["proof57"]["leg_seq"]]
             # Acknowledged motion on another trajectory (including pure
             # yaw) invalidates both the old origin and its longitudinal axis.
             # Stops, rejected plans and changes of leg number do not.
@@ -1913,6 +1933,7 @@ def supervise(
                 settling_for64=c.settling_for64 if c.verify is not None else None,
                 fault35=c.fault,
                 waiting35=c.wait34 is not None,
+                stopped_for85=c.stopped_for85(now),
                 quiet85=check_state(f,now)=="OK" and quiet(f),
                 can_start=c.can_start() and not c.auto_enabled,
                 auto_enabled=c.auto_enabled,
@@ -1937,6 +1958,7 @@ def supervise(
                                 and c.frame.get("why") == "BACKUP_NOT_ACTIVE"
                                 and isinstance(c.frame.get("proof57"), dict) else None),
                 session57=c.session,
+                side_ack63=c.side_ack63,
                 moves=c.moves,
                 stops=c.stops,
                 speed=f["speed"] if f else None,

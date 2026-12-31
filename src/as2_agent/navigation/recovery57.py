@@ -959,11 +959,17 @@ def braking_exit(scene, twist, limits, *, receding=False, audit=None):
     return measured_clear(scene, twist, limits, receding=receding, audit=audit)
 
 
-def measured_clear(scene, twist, limits, *, receding=False, travel=0.0, scan=False, audit=None):
+def braking_path(twist, limits, travel=0.0):
+    """Body-frame poses and sampling allowance through the longer of travel and braking."""
     from dataclasses import replace
     from sweep16 import trajectory
 
     poses, pad, _ = trajectory(twist, replace(limits, max_step=0.002), travel)
+    return poses, pad
+
+
+def measured_clear(scene, twist, limits, *, receding=False, travel=0.0, scan=False, audit=None):
+    poses, pad = braking_path(twist, limits, travel)
     return source_clear(scene, poses, pad, limits, receding=receding, scan=scan, audit=audit)
 
 

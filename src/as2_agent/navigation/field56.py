@@ -62,6 +62,19 @@ def cue(r, s):
         if job.get("kind")=="station" and not phase:
             phase=job.get("stage") or plan
         if job.get("kind")=="station" and phase!="PERSON_UNCERTAIN":
+            drift=seek.get("exit_drift85") or {}
+            status=drift.get("status")
+            if status=="BRAKE":
+                return ("TURN / BRAKE",f"转向时已前移 {drift['forward_m']*100:.1f} 厘米，停稳后核对退路。")
+            if status=="BRAKE_TIMEOUT":
+                return ("TURN / CHECK","未在限定时间内停稳，取消本次短退。")
+            if status=="BACKUP" and phase in ("BACKUP","PREPARE_BACKUP"):
+                return ("TURN / BACKUP",f"转向后计划短退 {drift['planned_m']*100:.1f} 厘米，执行前复核。")
+            if status=="VETO":
+                if drift.get("reason")=="INSUFFICIENT_PROGRESS":
+                    return ("TURN / REPLAN","可退距离不足以接近门外目标，取消本次短退。")
+                why=drift.get("rear") if drift.get("reason")=="REAR_VETO" else drift.get("reason")
+                return ("TURN / CHECK",f"转向后退路未通过复核（{why}），本次不后退。")
             if phase=="STATION_SETTLE" and "equipment_frames85" in seek:
                 n=seek["equipment_frames85"]
                 action="等待停稳拍照" if not n else f"已拍摄 {n}/3 帧"
@@ -79,11 +92,15 @@ def cue(r, s):
                 side=("侧方雷达未核实可通行" if checks.get("LEFT")==checks.get("RIGHT")=="SIDE_SCAN"
                       else "侧移未通过")
                 return ("TURN_BLOCKED",side+"，"+rear.get(checks.get("BACKUP"),"后退未通过")+"。保留任务，S 结束。")
+            if phase=="STATION_FACE" and (seek.get("exit_arc85") or {}).get("state")=="TURN_TO_ARC":
+                return ("EXIT / TURN","调整朝向，准备沿弧线出门。")
             hint={"LOCATING":"核对实验室底图","STATION_PLAN":"规划到站路线","STATION_ALIGN":"对齐下一段",
+                  "EXIT_GOAL":"本机 Qwen 正在选择门外目标","EXIT_ARC_REVIEW":"停稳复核出门弧线",
                   "BACKUP_SETTLE":"本段倒车已结束，等待确认停稳",
                   "RETREAT_BLOCKED":"倒车结束后仍未找到可执行的路线，已停止",
                   "HOME_ADJUST_BLOCKED":"返回区调整受阻，已停止重复掉头",
                   "STATION_FACE":"调整观察方向","STATION_SETTLE":"等待停稳采样","BYPASS":"沿已检查路线前进",
+                  "STATION_ADJUST":"等待停稳，复核到站短步调整",
                   "STATION_DRIFT":"等待停稳，核对是否已离开到站区",
                   "ROUTE_PREPARE_SIDE":"核对侧移空间","SIDESTEP":"正在侧移让出空间",
                   "PREPARE_BACKUP":"已核实退路，准备后退","BACKUP":"正在沿地图退让",

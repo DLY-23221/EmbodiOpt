@@ -19,8 +19,8 @@ from as2_agent.skills.target82 import canonical, display_name, parts, spatial, m
 
 import local43
 
-from as2_agent.agent.prompts import PROMPT, PREVIEW_PROMPT, MOTION_PROMPT, LAB_PROMPT, INTENT_REVIEW
-from as2_agent.agent.tools import ACTIVE, VISUAL, parse_action, requested_tools, unique_fields
+from as2_agent.agent.prompts import PROMPT, PREVIEW_PROMPT, MOTION_PROMPT, LAB_PROMPT, LAB_REVIEW, INTENT_REVIEW
+from as2_agent.agent.tools import ACTIVE, VISUAL, claims_station_execution, parse_action, requested_tools, unique_fields
 
 
 def mission_error(folder, live):
@@ -229,6 +229,22 @@ class Agent:
         messages.append(dict(role="user", content=command))
         return messages
 
+    def _review_early_done(self, command):
+        """One fresh selection. A rejected answer cannot supply a zone or a grant."""
+        from as2_agent.inspection.lab85 import agent_task
+        print("本轮尚无巡检或返程执行记录，请本机 Qwen 复核原指令。", flush=True)
+        try:
+            raw = self.model.reply([dict(role="system", content=LAB_REVIEW),
+                                    dict(role="user", content=command)], prefix='{"tool":"')
+            action = json.loads(raw, object_pairs_hook=unique_fields)
+        except (ValueError, TypeError, RuntimeError, OSError):
+            return None
+        if not isinstance(action, dict) or action.get("tool") not in ("inspect_lab", "return_home"):
+            return None
+        # first_reply follows the normal interlocks. proposal is reserved for
+        # explicitly authorized structured tasks and must never be used here.
+        return agent_task(self, command, first_reply=raw)
+
     def _ask(self, command):
         if not command.strip() or len(command) > 600 or "<|" in command:
             raise ValueError("请给出 1 到 600 个字符的任务")
@@ -347,6 +363,17 @@ class Agent:
                     continue
                 if any("error" in step["result"] for step in record["steps"]):
                     record.update(answer="有工具未能执行，请查看报告中的具体原因。")
+                    break
+                # Station results come directly from agent_task. Generic tools
+                # (including camera observations) cannot attest to a physical visit.
+                if lab_enabled and claims_station_execution(action["answer"], no_tools=not seen):
+                    retry = (motion_enabled and not seen and attempt == 0 and len(messages) == 2)
+                    if retry:
+                        lab = self._review_early_done(command)
+                        if lab is not None:
+                            lab["planning_retry"] = "UNVERIFIED_DONE"
+                            return self.save(lab)
+                    record.update(reason="UNVERIFIED_DONE", answer="本轮未执行定点巡检或返程，没有相应工具的执行记录。")
                     break
                 record.update(status="done", answer=action["answer"])
                 break
@@ -563,6 +590,13 @@ def main():
         state = agent.harness.get(args.task_id)["state"]
         print(result["answer"], "\n任务状态", state, "\n本地报告", agent.out / "index.html", flush=True)
         return int(state not in ("COMPLETE", "PLANNED", "PREVIEWED", "REPLAYED", "SESSION_ENDED"))
+    if args.command is None and sys.stdin.isatty() and sys.stdout.isatty():
+        # The kernel line discipline can erase a wide character from the
+        # buffer but leave half its width on screen. Let Readline own both.
+        import readline
+        readline.set_auto_history(False)
+        readline.parse_and_bind("tab: self-insert")
+        readline.parse_and_bind("set enable-bracketed-paste on")
     while True:
         command = args.command if args.command is not None else input(f"{title} > ")
         if command.strip() in ("退出", "quit", "exit"):
@@ -570,7 +604,8 @@ def main():
         if not command.strip() and args.command is None:
             continue
         result = agent.ask(command)
-        print(result["answer"], flush=True)
+        dialogue = args.allow_motion and result.get("status") == "done" and not result.get("steps")
+        print(("【仅对话，本轮未调用工具】" if dialogue else "") + result["answer"], flush=True)
         print("本地报告", agent.out / "index.html", flush=True)
         if args.command is not None:
             return int(result["status"] != "done" or any("error" in s["result"] for s in result["steps"]))

@@ -111,13 +111,14 @@ class Patrol(ExitStack):
         return self.process.wait(),None,self.token,self.folder
 
 
-def stationary(screen,task,seq,now):
-    # STATION_SETTLE retains the original Guard task in WAIT_FRESH. It still
-    # requires three new accepted frames to start the next motion session.
-    return (screen.get("auto_task")==task and screen.get("seq")==seq
+def stationary(screen,task,seq,now,outcome):
+    # wait_reason45 describes the old session. Only the guard can acknowledge
+    # the terminal zero command for this exact task, frame and outcome.
+    return (outcome in ("OBSERVED","EXTERIOR_ONLY","DEFERRED")
+            and screen.get("stopped_for85")==outcome
+            and screen.get("auto_task")==task and screen.get("seq")==seq
             and 0 <= now-screen.get("t",-1) < .30 and screen.get("active") is False
             and screen.get("moving57") is False and screen.get("quiet85") is True
-            and (screen.get("waiting35") is False or screen.get("wait_reason45")=="STATION_SETTLE")
             and not screen.get("settling_for64") and not screen.get("fault35")
             and screen.get("cmd")==[0,0,0])
 
@@ -151,6 +152,7 @@ class Handoff:
         self.owner = a.itinerary85["owner"]
         self.index = self.last_seq = 0
         self.start = self.hold = self.loading = None
+        self.timeout = None
         self.plans = Counter()
         self.published = False
 
@@ -197,20 +199,28 @@ class Handoff:
         if os.getppid()!=self.owner or (self.root/"abort").exists():
             tap.action("stop",source="PATROL_ABORT")
             return True
-        if now-self.start>=self.a.leg_seconds85 or (self.hold and now-self.hold>20):
+        if self.hold is not None:
+            screen=tap.panel.screen
+            if screen.get("fault35") or (screen and screen.get("auto_task")!=tap.task):
+                tap.panel.cancel()
+                tap.mission.outcome="DRIVE_FAULT" if screen.get("fault35") else "CANCELLED"
+                tap.done=True
+                return True
+        if ((self.hold is None and now-self.start>=self.a.leg_seconds85)
+                or (self.hold is not None and now-self.hold>20)):
+            phase=("TRAVEL" if self.hold is None else "STOP_CONFIRMATION" if not self.published
+                   else "NEXT_GRANT" if self.loading is None else "NEXT_LOAD")
+            self.timeout=dict(phase=phase,leg_s=round(now-self.start,3),
+                              hold_s=None if self.hold is None else round(now-self.hold,3),
+                              seq=tap.panel.seq,why=tap.panel.screen.get("why"),
+                              previous_stop=tap.panel.screen.get("wait_reason45"))
             tap.panel.cancel()
             tap.mission.outcome="TIMEOUT"
             tap.done=True
             return True
         if self.hold is None:
             return False
-        screen=tap.panel.screen
-        if screen.get("fault35") or (screen and screen.get("auto_task")!=tap.task):
-            tap.panel.cancel()
-            tap.mission.outcome="DRIVE_FAULT" if screen.get("fault35") else "CANCELLED"
-            tap.done=True
-            return True
-        if stationary(screen,tap.task,tap.panel.seq,now):
+        if stationary(screen,tap.task,tap.panel.seq,now,tap.mission.outcome):
             self.advance(tap)
         time.sleep(.006)
         return True

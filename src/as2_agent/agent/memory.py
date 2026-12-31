@@ -8,7 +8,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
-from as2_agent.inspection.assets85 import POINT_GOALS, ZONE_NAMES
+from as2_agent.inspection.assets85 import POINT_GOALS, ZONE_NAMES, MEETING_PATROL, MEETING_SURVEY
 
 ZONES = (*ZONE_NAMES, "HOME")
 BLOCKED = ("TURN_BLOCKED", "ROUTE_BLOCKED_ENTRY", "TRAJECTORY_BLOCKED", "PATH_BLOCKED",
@@ -36,7 +36,9 @@ def room_evidence(mission):
         return None
     room = mission.get("room85") or {}
     state = room.get("state")
-    if state == "OPEN" and room.get("view") == "MEETING-R" and mission.get("samples", 0) >= 9:
+    views = room.get("views", list(MEETING_SURVEY))
+    if (state == "OPEN" and room.get("view") == "MEETING-R"
+            and views in (list(MEETING_PATROL),list(MEETING_SURVEY)) and mission.get("samples")==3*len(views)):
         return "INDOOR_SAMPLES"
     return state if state in ("BLOCKED", "INSUFFICIENT_LIDAR", "CLOSED") else "INCOMPLETE"
 
@@ -56,7 +58,8 @@ def _feedback(events):
             selected = None
         elif status == "SELECTED" and pending:
             choice = event.get("choice")
-            if choice in DETOURS and choice in pending.get("options", {}):
+            if choice in DETOURS and (choice in pending.get("options", {}) or
+                    (choice in pending.get("recheck", ()) and isinstance(event.get("verified"),dict))):
                 selected = choice
             else:
                 pending = None
@@ -94,19 +97,24 @@ def detour_events(events, current):
                         k:round(values[k],2) for k in ("width_m","remaining_m","turn_deg")
                         if type(values.get(k)) in (int,float) and abs(values[k]) <= 180}
             item = dict(options=options,policy="UNKNOWN")
+            recheck = [key for key in DETOURS if key in e.get("recheck", ())]
+            if recheck:
+                item["recheck"] = recheck
             records.append(item)
         elif item is not None:
             key = e.get("choice")
             digest = e.get("skill_digest")
             if digest:
                 item["policy"] = "CURRENT" if digest==current else "OTHER"
-            if status in ("SELECTED","REJECTED_BY_SCAN") and key in item["options"]:
+            requested = key in item.get("recheck", ()) and (
+                status=="REJECTED_BY_SCAN" or isinstance(e.get("verified"),dict))
+            if status in ("SELECTED","REJECTED_BY_SCAN") and (key in item["options"] or requested):
                 item.update(action=key,review=status)
                 if status=="SELECTED":
                     continue
             elif status in ("HOLD","STALE","UNAVAILABLE"):
                 item["action"] = status
-            elif (status=="FEEDBACK" and key in item["options"] and key==item.get("action")
+            elif (status=="FEEDBACK" and item.get("review")=="SELECTED" and key==item.get("action")
                   and e.get("reason") in ("REACHED","TIMEOUT","SCAN_BLOCKED","INTERRUPTED",*BLOCKED)):
                 item["feedback"] = e["reason"]
             item = None
@@ -133,7 +141,8 @@ def _fact(summary):
                              and e.get("status")=="RESTORED")
         fact["task_choices"]=dict(Counter(e["choice"] for e in (m.get("task_decisions85") or [])
             if isinstance(e,dict) and e.get("state")=="ACCEPTED" and
-            e.get("choice") in ("REPLAN","RELOCALIZE","WAIT","STOP","DEFER")))
+            e.get("choice") in ("REPLAN","RELOCALIZE","WAIT","STOP","DEFER",
+                                "EXIT_LEFT","EXIT_CENTER","EXIT_RIGHT")))
     digest = m.get("advice_skill")
     if isinstance(digest,str) and re.fullmatch("[0-9a-f]{64}",digest):
         requests = detour_events(m.get("advice85") or [],digest)

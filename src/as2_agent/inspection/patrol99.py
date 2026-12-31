@@ -13,10 +13,9 @@ from as2_agent.localization import map86
 from as2_agent.mapping import passage99
 from as2_agent.inspection import semantic85 as sem
 from as2_agent.mapping import semantic99 as stage
-from as2_agent.inspection.assets85 import ATLAS_STATIONS, POINT_GOALS
+from as2_agent.inspection.assets85 import ATLAS_STATIONS, POINT_GOALS, MEETING_PATROL, MEETING_SURVEY as ROOM
 from wire43 import save
 
-ROOM=('MEETING-C','MEETING-L','MEETING-R')
 
 
 def meeting_slot(data,pose):
@@ -43,7 +42,7 @@ def stops(data,zones,door='UNKNOWN'):
             raise ValueError(key+' 没有观察点')
         result.append(key+'-C')
         if key=='MEETING' and door=='OPEN':
-            result.extend(ROOM[1:])
+            result.extend(MEETING_PATROL[1:])
     return result
 
 
@@ -125,7 +124,7 @@ def recheck(source,folders,out):
             (out/'photos'/(name+'.jpg')).write_bytes(pair['jpeg'].tobytes())
     room=marks['zones']['MEETING']
     room['stations']={n:n for n in ROOM}
-    room['note']=data['zones']['MEETING']['note']='门外查看门状态，门内分两个方向核对人员和照明。历史门状态不用于本轮通行。'
+    room['note']=data['zones']['MEETING']['note']='巡检时结合门外与室内右侧画面判断人员和照明。历史门状态不用于本轮通行。'
     data['zones']['MEETING']['door_state']='UNKNOWN'
     data['stage']=8
     new=sem._Snapshot(out,snap.revision)
@@ -269,8 +268,8 @@ def station_reference(folder,data,station):
     return reference
 
 
-def meeting_visit(folder,reference):
-    """Bind both interior views to the same field-checked map as MEETING-C."""
+def meeting_visit(folder,reference,*,exit_only=False):
+    """Validate the original survey before deriving a right-only patrol route."""
     from as2_agent.inspection.meeting85 import MeetingVisit
     _,_,grid,lo,data=reference
     audit=stage.read(folder/'inspection99.json')
@@ -311,7 +310,7 @@ def meeting_visit(folder,reference):
                 or stations[key]!=[*change['xy_m'],source[2]]
                 or info.get('shift_m')!=round(math.dist(source[:2],change['xy_m']),4)):
             raise ValueError('会议室转身点与实拍记录、朝向或偏移不符。')
-    return MeetingVisit(data,grid,lo,path)
+    return MeetingVisit(data,grid,lo,path,patrol=not exit_only)
 
 
 def check_home(folder,data,home):
@@ -368,7 +367,7 @@ def plan(folder,snap,zones,start=None,*,home=False,start_grid=None,entry_plan=No
             paths.append(dict(end=name,xy=path,metres=round(sum(math.dist(a,b) for a,b in zip(path,path[1:])),3)))
         current=goal
     result=dict(revision=snap.revision,stops=names,start=start,paths=paths,
-                conditional=list(ROOM[1:]) if 'MEETING' in zones else [],live=False)
+                conditional=list(MEETING_PATROL[1:]) if 'MEETING' in zones else [],live=False)
     if entry_plan is not None and ROOM[0] in names:
         result['pending_entry85']=entry_plan[:,:2].tolist()
     return result
@@ -418,15 +417,15 @@ def preview_route(folder, snap, grid, lo, zones, pose=None, *, home=False, start
             raise ValueError("当前巡检图未设置固定返回点。")
         if zones and zones[0]=="MEETING":
             raise ValueError("本轮会议室巡检需从门外开始")
-        template=room or meeting_visit(folder,(None,None,grid,lo,snap.data))
+        template=room or meeting_visit(folder,(None,None,grid,lo,snap.data),exit_only=True)
         if template is None:
             raise ValueError("已定位在会议室内，缺少已标定的出门路线")
         leg=MeetingExit(template)
         approach=leg.plan_approach(lambda a,b:sem.plan(folder,a,b,expected_revision=snap.revision,
                               rolling=True,start_grid=(grid,lo)),pose,leg.entry_plan[0],None)
         xy=[list(map(float,q[:2])) for q in approach]
-        return dict(revision=snap.revision,stops=["EXIT_STAGING"],start=pose,live=False,
-                    paths=[dict(end="EXIT_STAGING",xy=xy,metres=round(sum(math.dist(a,b)
+        return dict(revision=snap.revision,stops=["EXIT_APPROACH"],start=pose,live=False,
+                    paths=[dict(end="EXIT_APPROACH",xy=xy,metres=round(sum(math.dist(a,b)
                                 for a,b in zip(xy,xy[1:])),3))],
                     pending_exit85=leg.entry_plan[:,:2].tolist(),
                     conditional=stops(snap.data,zones)+(["HOME"] if home else []))
@@ -475,13 +474,13 @@ def offline(agent,zones,*,room_check='both',home=False,start=None):
         if 'CART' in zones:
             answer+='正式巡检需到 CART-C 停稳拍照，起点画面不计作到站。'
         if result.get("pending_exit85"):
-            answer+="里程只计至门内复核点，出门需重新核实通行条件。"
+            answer+="预估里程计至门外，穿门前需实时核实通行条件。"
         elif result['conditional']:
             what={'both':'人员和照明','people':'人员','light':'照明'}[room_check]
             answer+=f'会议室检查{what}。'
             if result.get('pending_entry85'):
-                answer+='已规划到室内 MEETING-L，里程只计至门外。'
-            answer+='实机核实门已打开且能通行后再去室内两个观察点。'
+                answer+='已规划到室内右侧 MEETING-R，里程只计至门外。'
+            answer+='实机核实可通行后只去室内右侧，结合门外与室内照片判断。'
         answer+=('只采集起点数据，未发运动指令。' if pose else '未连接设备，未执行巡检。')
         return dict(status='COMPLETE',planned=names,metres=length,route=path.name,
                     report=os.path.relpath(folder/'index.html',agent.out)),answer

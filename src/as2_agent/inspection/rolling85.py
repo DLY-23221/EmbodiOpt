@@ -38,6 +38,62 @@ def obstacle_points(scene, pose):
     return np.vstack([points for points,_ in obstacle_layers(scene,pose)])
 
 
+class StationApproach:
+    """Optional final bend on open floor, in map coordinates. Never an arrival."""
+    BEHIND_M = .95
+    OFFSET_M = np.array([0., .40, -.40, .75, -.75, 1., -1.])
+    OPEN_M = .55
+
+    def __init__(self):
+        self.via = None
+        self.finished = False
+
+    def finish(self):
+        self.via = None
+        self.finished = True
+
+    def guide(self, path, start, goal, heading, room):
+        # Only improve a direct approach from the wrong side of the arrow.
+        # The normal solver owns confined aisles and every actual command.
+        if self.finished:
+            return None
+        frame = rot(heading)
+        rel = (start - goal) @ frame
+        distance = np.linalg.norm(rel)
+        if self.via is None:
+            if not (1.1 <= distance <= 2.70 and rel[0] > 0):
+                return None
+            # Leave space for the body to swing at the bend. A lateral
+            # offset prevents passing through the arrival disc on the way.
+            bends = goal - self.BEHIND_M * frame[:, 0] + self.OFFSET_M[:, None] * frame[:, 1]
+            costs = (np.linalg.norm(bends-start, axis=1) + np.hypot(self.BEHIND_M, self.OFFSET_M)
+                     + L * np.abs(np.arctan2(self.OFFSET_M, self.BEHIND_M)))
+            candidates = bends[np.argsort(costs)]
+        else:
+            # Once within the bend's hand-off radius, return control to the
+            # real goal. Do not chase a waypoint behind the robot.
+            if math.dist(start, self.via) <= .36 or rel[0] <= -self.BEHIND_M:
+                self.finish()
+                return None
+            candidates = (self.via,)
+        for bend in candidates:
+            if self.via is None:
+                line = bend - start
+                closest = start + line * np.clip((goal-start) @ line / (line @ line), 0., 1.)
+                if math.dist(closest, goal) < self.OPEN_M:
+                    continue
+            # Both chords must still exist in this scan. Check the actual
+            # clearance at the bend as well as the static equipment preference.
+            if not all(path.clear_chord(a, b, self.OPEN_M, preferred=True, live_room=room)
+                       for a, b in ((start, bend), (bend, goal))):
+                continue
+            self.via = bend
+            return bend
+        if self.via is not None:
+            self.finish()
+        return None
+
+
 class GoalGrid:
     """Eight-connected known floor with indivisible, already checked door edges."""
 

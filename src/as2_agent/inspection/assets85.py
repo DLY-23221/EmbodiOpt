@@ -2,6 +2,9 @@
 
 from pathlib import Path
 
+# Retain all three survey views for atlas validation and old reports.
+MEETING_SURVEY = ("MEETING-C", "MEETING-L", "MEETING-R")
+MEETING_PATROL = ("MEETING-C", "MEETING-R")
 EXT_POINTS = ("EXT-A", "EXT-B", "EXT-C")
 ASSETS = {
     "CART": ("小车设备区", 2, "辆"),

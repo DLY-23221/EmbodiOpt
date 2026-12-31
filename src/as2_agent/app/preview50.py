@@ -1032,7 +1032,7 @@ class Tap:
             s57 = self.panel.screen
             if (s57.get("auto_task") == r["task"]
                     and 0 <= time.monotonic() - s57["t"] <= .18 and s57["seq"] < seq):
-                for name in ("inactive_leg63", "reverse_replan63", "reverse_hold63", "reverse_limit63"):
+                for name in ("inactive_leg63", "reverse_replan63", "reverse_hold63", "reverse_limit63", "side_ack63"):
                     if s57.get(name):
                         r[name] = s57[name]
             if (
@@ -2370,6 +2370,8 @@ def session(a, cfg, vision, target):
                 result["cancel_source85"]=tap.cancel_source85
             if getattr(tap,"handoff85",None):
                 batch=tap.handoff85
+                if batch.timeout:
+                    result["timeout85"]=batch.timeout
                 summary["itinerary85"]=batch.stations
                 summary["seq_range85"]=[batch.last_seq+1,tap.panel.seq]
                 summary["session_plans85"]=summary["plans"]

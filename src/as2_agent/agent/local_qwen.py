@@ -13,6 +13,19 @@ from follow.selection import Qwen, parse_choice
 MODEL = Path(os.environ.get("AS2_QWEN_DIR") or Path(__file__).resolve().parents[3] / "weights" / "Qwen3.5-4B")
 
 
+def chat_prompt(processor, messages):
+    """Preserve the operator's literal text across Qwen's Jinja trim filter."""
+    prompt = processor.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    # The first user message is the original command on tool follow-ups too.
+    text = next((m["content"] for m in messages if m["role"] == "user"), None)
+    if isinstance(text, str) and text != text.strip():
+        header = "<|im_start|>user\n"
+        end = "<|im_end|>"
+        prompt = prompt.replace(header + text.strip() + end, header + text + end, 1)
+    return prompt
+
+
 class LocalModel:
     def __init__(self):
         self.processor = self.net = None
@@ -59,8 +72,7 @@ class LocalModel:
         with self.lock:
             self.load()
             import torch
-            prompt = self.processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            prompt = chat_prompt(self.processor, messages)
             batch = self.processor(text=[prompt + prefix], images=images, return_tensors="pt").to(self.net.device)
             length = batch["input_ids"].shape[1]
             if length > 4096:

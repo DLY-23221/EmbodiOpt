@@ -326,8 +326,10 @@ class _VisitFixture:
         harness.m=self.m
         harness.guard.reverse57=harness.guard.retrace58=harness.guard.side63=True
         def step(obstacle=None,configure=None):
-            p=harness.feed(obstacle=obstacle,configure=configure or harness.recovery_scan,
-                           points=np.ones((5,3)))
+            def with_ack(row,world):
+                row["side_ack63"]=harness.guard.side_ack63
+                (configure or harness.recovery_scan)(row,world)
+            p=harness.feed(obstacle=obstacle,configure=with_ack,points=np.ones((5,3)))
             self.m.pool.submit(lambda:None).result(timeout=2)
             return p
         return harness,step
@@ -486,9 +488,9 @@ class RecoveryAdviceTests(unittest.TestCase):
                                    warning63=np.zeros((2*MID+1,2*MID+1),bool))
         self.block()
         self.diag["reverse_limit85"]=dict(leg=1317,back_m=.097,limit_m=.2,elapsed_s=5.)
-        def guide(t):
+        def guide(t,stamp=42):
             return self.advice.guide(self.point,self.scene,np.zeros(3),t,1,self.diag,pose=np.zeros(3),
-                    pair=(self.jpeg,None,None,42),stamp=42,lane=(np.array([.52,0.]),0.,.54))
+                    pair=(self.jpeg,None,None,stamp),stamp=stamp,lane=(np.array([.52,0.]),0.,.54))
         self.assertFalse(guide(2.6))
         payload=json.loads((self.folder/"recovery_request.json").read_text())
         self.assertAlmostEqual(payload["retreat"]["back_m"],.097)
@@ -499,9 +501,46 @@ class RecoveryAdviceTests(unittest.TestCase):
         model=Mock()
         model.reply.return_value='{"choice":"LEFT"}'
         answer(self.folder,model)
+        self.assertFalse(guide(2.9))
+        self.assertIsNotNone(self.advice.pending)
         self.scene.openings85.occupied63[MID+9,MID]=True
-        self.assertFalse(guide(3.))
+        self.assertFalse(guide(3.,stamp=43))
         self.assertEqual(self.advice.events[-1]["status"],"REJECTED_BY_SCAN")
+
+    def test_held_detour_gets_a_fresh_review_without_selecting_it(self):
+        from as2_agent.inspection.recovery_advice85 import answer, StallReview
+        self.block()
+        self.guide()
+        model=Mock(reply=Mock(return_value='{"choice":"HOLD"}'))
+        answer(self.folder,model)
+        self.assertFalse(self.guide(3.))
+        self.assertIsNone(self.advice.active)
+        stall=StallReview(self.folder,"MEETING-C",can_defer=False)
+        def tick(t):
+            diag=dict(held_detour85=self.advice.held)
+            return stall.update(t,"ROUTE_OVERLAP",[0.,0.,0.],1,[0.,0.,0.],diag,outside=False)
+        tick(3.)
+        tick(9.2)
+        request=json.loads((self.folder/"stall_request.json").read_text())
+        self.assertIn("RECHECK_DETOUR",request["options"])
+        self.assertNotIn("STOP",request["options"])
+        self.assertIn("RIGHT",request["held_detour"]["options"])
+        reply={"id":request["id"],"choice":"RECHECK_DETOUR"}
+        (self.folder/"stall_reply.json").write_text(json.dumps(reply))
+        self.assertEqual(tick(9.4),"RECHECK_DETOUR")
+        self.advice.recheck_held(9.4)
+        self.assertFalse(self.guide(9.5,stamp=2600000000))
+        self.assertIsNone(self.advice.pending)
+        self.assertFalse(self.guide(9.6))
+        job=json.loads((self.folder/"recovery_request.json").read_text())
+        self.assertGreater(job["scan_ns"],2600000000)
+        self.assertEqual(job["previous_hold"]["choice"],"HOLD")
+        answer(self.folder,model)
+        self.assertFalse(self.guide(10.))
+        self.assertIsNone(self.advice.active)
+        tick(10.)
+        tick(16.2)
+        self.assertEqual(stall.events[-1]["options"],["WAIT","STOP"])
 
     def test_only_matching_observed_detours_are_given_to_qwen(self):
         from as2_agent.inspection.recovery_advice85 import answer
@@ -543,6 +582,27 @@ class RecoveryAdviceTests(unittest.TestCase):
         answer(self.folder,Mock(reply=Mock(return_value='{"choice":"BACKUP","speed":1}')))
         self.assertFalse(self.guide(3.))
         np.testing.assert_equal(self.point.target,[2.,0.])
+
+    def test_detour_prompt_and_invalid_reply_use_actual_options(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        from as2_agent.agent.task_loop import TaskLoop
+        self.block()
+        self.guide()
+        model=Mock(reply=Mock(return_value='{"choice":"BACKUP"}'))
+        loop=TaskLoop(model,"返回固定点",[],True)
+        loop.path=self.folder/"decisions.jsonl"
+        answer(self.folder,model,loop=loop)
+        prompt=model.reply.call_args.args[0][0]["content"]
+        self.assertIn("LEFT",prompt)
+        self.assertNotIn("BACKUP",prompt)
+        self.assertIn('{"choice":"LEFT"}',prompt)
+        self.assertIn('{"choice":"HOLD"}',prompt)
+        self.assertFalse(self.guide(3.))
+        row=json.loads(loop.path.read_text())
+        self.assertEqual(row["raw_reply"],'{"choice":"BACKUP"}')
+        self.assertEqual(row["error"],"NOT_OFFERED")
+        self.assertNotIn("raw_reply",loop.events[-1])
+        self.assertEqual(self.diag["advice85"]["reason"],"NOT_OFFERED")
 
     def test_rescan_rejects_new_obstacle_and_outdated_response(self):
         from as2_agent.inspection.recovery_advice85 import answer
@@ -592,6 +652,54 @@ class RecoveryAdviceTests(unittest.TestCase):
         self.assertFalse(list(self.folder.iterdir()))
         self.assertEqual(self.advice.audit()["events"],{"MISSING_CAMERA":1})
 
+    def test_station_requests_direction_even_without_verified_options(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        from as2_agent.navigation.grid50 import Scene,N
+        self.scene=Scene(np.zeros((N,N),bool),np.zeros((N,N),bool))
+        self.block()
+        reports=dict(SHIFT_LEFT="SIDE_SCAN",SHIFT_RIGHT="SIDE_GROUND",
+                     FORWARD="NO_NEW_EXIT",BACKUP="RECENT_GAP")
+        def guide(t):
+            directions={}
+            def steps(keys):
+                directions.update({key:reports[key] for key in keys})
+                self.diag["ground85"]={"SHIFT_RIGHT":dict(required=51,recent_support=45,carried_support=14)}
+                return {}
+            return self.guide(t,steps=steps,directions=directions)
+        self.assertFalse(guide(2.6))
+        model=Mock(reply=Mock(return_value='{"choice":"SHIFT_RIGHT"}'))
+        answer(self.folder,model)
+        request=json.loads(model.reply.call_args.args[0][-1]["content"][-1]["text"])
+        self.assertEqual(request["options"],{})
+        self.assertEqual(request["directions"],reports)
+        self.assertEqual(request["ground"]["SHIFT_RIGHT"]["recent_support"],45)
+        self.assertEqual(request["ground"]["SHIFT_RIGHT"]["carried_support"],14)
+        self.assertEqual(set(request["recheck"]),set(reports))
+        for reason in ("SIDE_GROUND","RECENT_GAP","COLLISION"):
+            self.assertIn(reason,model.reply.call_args.args[0][0]["content"])
+        self.assertFalse(guide(2.6))  # Identical sensor timestamp.
+        self.assertIsNotNone(self.advice.pending)
+        reports["SHIFT_RIGHT"]="SIDE_OCCUPIED"
+        self.assertFalse(guide(3.))
+        self.assertIsNone(self.advice.active)
+        self.assertNotIn("recovery_step85",self.diag)
+        self.assertEqual(self.advice.events[-1]["reason"],"SIDE_OCCUPIED")
+        self.assertFalse(guide(4.1))
+        again=json.loads((self.folder/"recovery_request.json").read_text())
+        self.assertEqual(again["memory"][-1]["reason"],"SIDE_OCCUPIED")
+        self.assertNotIn("SHIFT_RIGHT",again["recheck"])
+        self.assertIn("BACKUP",again["recheck"])
+
+    def test_recheck_needs_new_controller_proof_before_selection(self):
+        from as2_agent.inspection.recovery_advice85 import answer
+        self.block()
+        self.guide(steps=lambda keys:{},directions={"BACKUP":"RECENT_GAP"})
+        answer(self.folder,Mock(reply=Mock(return_value='{"choice":"BACKUP"}')))
+        proof=dict(leg_m=.1,probe_m=.12,opened=["right"],width_m=.5,remaining_m=1.,turn_deg=0.)
+        self.assertTrue(self.guide(3.,steps=lambda keys:{"BACKUP":proof},directions={"BACKUP":"CLEAR"}))
+        self.assertEqual(self.diag["recovery_step85"],"BACKUP")
+        self.assertEqual(self.advice.events[-1]["status"],"SELECTED")
+
     def test_unknown_floor_offers_no_candidate(self):
         from as2_agent.navigation.grid50 import Scene,N
         self.scene=Scene(np.zeros((N,N),bool),np.zeros((N,N),bool))
@@ -599,6 +707,17 @@ class RecoveryAdviceTests(unittest.TestCase):
         self.assertFalse(self.guide())
         self.assertFalse(list(self.folder.iterdir()))
         self.assertEqual(self.advice.audit()["events"],{"NO_VERIFIED_OPTION":1})
+
+    def test_missing_direction_reply_does_not_starve_task_review(self):
+        from as2_agent.inspection.recovery_advice85 import StallReview
+        self.advice.stall=StallReview(self.folder,"HOME",can_defer=False)
+        self.block()
+        self.guide()
+        self.assertIsNotNone(self.advice.pending)
+        self.assertFalse(self.guide(30.))
+        self.advice.observe(30.,"ROUTE_OVERLAP","MAP_GAP",np.zeros(3))
+        self.assertFalse(self.guide(33.))
+        self.assertIsNone(self.advice.pending)
 
     def test_advice_first_stop_reason_does_not_count_an_inference(self):
         a=self.advice
@@ -923,6 +1042,34 @@ class Visit(_VisitFixture,unittest.TestCase):
         occ[M+10,M]=True
         self.assertLessEqual(decide()["cmd"][0],0.)
 
+    def test_pivot_travel_limits_tail_advance_even_when_turn_has_changed_heading(self):
+        from as2_agent.navigation.grid50 import M,N,Scene
+        from as2_agent.navigation.nav50 import Local
+        for drift in (.0,.13,.31):
+            with self.subTest(drift=drift):
+                occ=np.zeros((N,N),bool)
+                occ[M-5,M+7]=occ[M,M+8]=True
+                local=Local(point_goal=True)
+                def step(t,x,credit):
+                    scene=Scene(occ,~occ,offset=np.array([-x,0.]))
+                    scene.pivot_forward85=credit
+                    return local.decide(scene,np.array([x,0.,0.]),t,np.array([-.61-x,-.96]),
+                                        np.zeros(2),np.empty((0,2)),np.zeros(3),seq=int(t*10))
+                plan=step(.1,0.,drift)
+                if drift>.20:
+                    self.assertNotEqual(plan.get("result"),"TURN_ADVANCE")
+                    self.assertLessEqual(plan["cmd"][0],0.)
+                    self.assertEqual(plan["advance_check85"]["status"],"PIVOT_TRAVEL")
+                    local.cancel()
+                    self.assertEqual(step(.8,0.,0.)["advance_check85"]["status"],"PIVOT_TRAVEL")
+                    local.reset_advance()
+                    self.assertEqual(step(.9,0.,0.)["result"],"TURN_ADVANCE")
+                    continue
+                self.assertEqual(plan["result"],"TURN_ADVANCE")
+                self.assertAlmostEqual(plan["advance85"]["remaining_m"],.20-drift)
+                self.assertEqual(step(.2,.20-drift,0.)["mode"],"REPLAN_AFTER_ADVANCE")
+                self.assertNotEqual(step(.3,.20-drift,0.).get("result"),"TURN_ADVANCE")
+
     def test_station_tail_clearance_is_one_straight_odometry_leg_then_replan(self):
         from as2_agent.navigation.grid50 import M,N,Scene,rot
         from as2_agent.navigation.nav50 import Local
@@ -959,6 +1106,24 @@ class Visit(_VisitFixture,unittest.TestCase):
                 self.assertEqual(plan["cmd"],[0.,0.,0.])
                 self.assertAlmostEqual(plan["advance85"]["moved_m"],.20)
                 self.assertIsNone(local.route)
+                # The tail still blocks a complete pivot, but a checked turn
+                # and its first forward segment now fit at this pose.
+                _,plan=step(.8,.20)
+                self.assertNotEqual(plan.get("result"),"TURN_ADVANCE")
+                self.assertEqual(plan["advance_check85"]["status"],"TURN_AVAILABLE")
+
+    def test_station_tail_advance_needs_a_way_out_after_the_straight(self):
+        from as2_agent.navigation.grid50 import M,N,Scene
+        from as2_agent.navigation.nav50 import Local
+        from as2_agent.navigation.recovery57 import assess,straight
+        occ=np.zeros((N,N),bool)
+        occ[M-5,M+7]=occ[M,M+8]=occ[M+12,M-7]=True
+        scene=Scene(occ,~occ)
+        self.assertEqual(assess(scene,straight(scene,.20)),"CLEAR")
+        plan=Local(point_goal=True).decide(scene,np.zeros(3),.1,np.array([-.61,-.96]),
+                np.zeros(2),np.empty((0,2)),np.zeros(3))
+        self.assertNotEqual(plan.get("result"),"TURN_ADVANCE")
+        self.assertEqual(plan["advance_check85"]["status"],"COLLISION")
 
     def test_station_tail_clearance_stops_for_new_obstacle_or_unknown_floor(self):
         from as2_agent.navigation.grid50 import M,N,Scene
@@ -1693,6 +1858,33 @@ class Visit(_VisitFixture,unittest.TestCase):
         self.assertFalse(any(h.guard.last))
         self.assertEqual(h.row["nav50"]["overlap85"]["reason"],"SETTLE")
 
+    def test_near_front_cell_does_not_abort_a_measured_side_escape(self):
+        h,step=self.blocked_bend()
+        for _ in range(30):
+            step([.4,.25])
+            if h.row["nav50"]["mode"]=="PREPARE_SIDE":break
+        self.assertEqual(h.row["nav50"]["mode"],"PREPARE_SIDE")
+        for _ in range(28):
+            step([.45,0.])
+            if self.m.route80.side.used:break
+        self.assertAlmostEqual(h.xy[1],-.08,delta=.011)
+        self.assertIsNotNone(self.m.route80.side.used)
+
+    def test_cancelled_before_start_does_not_count_as_executed(self):
+        h,step=self.blocked_bend()
+        for _ in range(30):
+            step([.4,.25])
+            if h.row["nav50"]["mode"]=="SIDESTEP":break
+        self.assertFalse(any(h.guard.last))
+        step([.40,0.])
+        self.assertEqual(self.m.route80.side.trial.attempts,0)
+        for _ in range(20):
+            step([.4,.25])
+            if h.guard.last[1]:break
+        self.assertLess(h.guard.last[1],0.)
+        step([.40,0.])
+        self.assertEqual(self.m.route80.side.trial.attempts,1)
+
     def test_no_route_reports_vetoes_on_both_sides(self):
         from as2_agent.navigation.recovery57 import observe
         h,step=self.blocked_bend()
@@ -1701,7 +1893,7 @@ class Visit(_VisitFixture,unittest.TestCase):
             strip=np.array([[.3,.32,-.4],[.3,-.32,-.4],[-.55,0.,-.40]])
             row["strips57"]=observe(world,strip,defer_rear=True,sides=True)
         for _ in range(17):
-            step([.45,0.],both)
+            step([.40,0.],both)
             self.assertFalse(any(h.guard.last))
         nav=h.row["nav50"]
         self.assertEqual(nav.get("mode"),"NO_ROUTE")
@@ -1740,7 +1932,7 @@ class Visit(_VisitFixture,unittest.TestCase):
             if h.guard.last[1]:
                 break
         self.assertGreater(h.guard.last[1],0.)
-        step([.45,0.],mirror)
+        step([.40,0.],mirror)
         self.assertFalse(any(h.guard.last))
         self.assertEqual(h.row["nav50"]["side63"]["reason"],"SIDE_OCCUPIED")
 
@@ -1750,6 +1942,51 @@ class Visit(_VisitFixture,unittest.TestCase):
             step([2.,.25])
             self.assertFalse(any(h.guard.last))
         self.assertEqual(h.row["nav50"]["side63"]["checks"]["right"],"NO_NEW_EXIT")
+
+    def test_interrupted_side_escape_rechecks_after_veto_then_keeps_completed_budget(self):
+        h,step=self.blocked_bend()
+        for _ in range(25):
+            step([.4,.25])
+            if h.guard.last[1]:break
+        self.assertLess(h.guard.last[1],0.)
+        h.xy[:]=0.  # First command never reached the base (WAIT_FRESH).
+        step([.40,0.])
+        self.assertFalse(any(h.guard.last))
+        for _ in range(8):
+            step([.40,0.])
+            self.assertFalse(any(h.guard.last))
+        for _ in range(35):
+            step([.4,.25])
+            if h.xy[1]<-.07:break
+        self.assertLess(h.xy[1],-.07)
+        for _ in range(20):step([.4,.25])
+        self.assertGreater(h.xy[1],-.10)
+        self.assertIsNotNone(self.m.route80.side.used)
+
+    def test_partial_side_motion_does_not_restart_a_whole_leg(self):
+        h,step=self.blocked_bend()
+        for _ in range(30):
+            step([.4,.25])
+            if h.xy[1]<-.025:break
+        self.assertLess(h.xy[1],-.025)
+        step([.40,0.])
+        self.assertFalse(any(h.guard.last))
+        for _ in range(36):
+            step([.4,.25])
+            if self.m.route80.side.used:break
+        self.assertIsNotNone(self.m.route80.side.used)
+        self.assertAlmostEqual(h.xy[1],-.08,delta=.01)
+
+    def test_no_motion_escape_retries_are_bounded(self):
+        h,step=self.blocked_bend()
+        commands=0
+        for _ in range(110):
+            step([.40,0.] if h.guard.last[1] else [.4,.25])
+            if h.guard.last[1]:
+                commands+=1
+                h.xy[:]=0.
+        self.assertEqual(commands,3)
+        self.assertEqual(h.row["nav50"]["side63"]["reason"],"RETRY_LIMIT")
 
     def test_side_escape_requires_covered_ground_and_fresh_scan(self):
         from path6 import MID
@@ -1869,6 +2106,11 @@ class Visit(_VisitFixture,unittest.TestCase):
             opts=self.m.advice.events[-1]["options"]
             self.assertIn(key,opts)
             self.assertNotIn("SHIFT_LEFT",opts)
+            if key in ("SHIFT_RIGHT","BACKUP"):
+                ground=self.m.advice.events[-1]["ground"][key]
+                self.assertGreater(ground["required"],0)
+                self.assertEqual(ground["recent_support"],ground["required"])
+                self.assertNotIn("measured",ground)
             answer(folder,Mock(reply=Mock(return_value=json.dumps(dict(choice=key)))))
             if key in ("BACKUP","FORWARD"):
                 for _ in range(35):
@@ -1895,15 +2137,87 @@ class Visit(_VisitFixture,unittest.TestCase):
             self.assertFalse(any(h.guard.last))
             self.assertEqual(h.row["nav50"]["side63"]["reason"],"SIDE_OCCUPIED")
             self.assertEqual(self.m.advice.feedback[-1]["reason"],"SIDE_OCCUPIED")
+            self.assertIsNone(self.m.route80.side.used)
+            self.assertEqual(self.m.route80.side.trial.attempts,1)
+            self.assertNotIn(key,self.m.advice.tried)
+            for _ in range(45):
+                step(obstacle)
+                if self.m.advice.pending:break
+            self.assertTrue(self.m.advice.pending)
+            self.assertIn(key,self.m.advice.events[-1]["options"])
 
     def test_model_step_uses_the_existing_measured_side_leg_and_brakes(self):
         self.checked_step([.4,.25],"SHIFT_RIGHT")
+
+    def test_advised_right_step_uses_same_sweep_as_local_escape_at_left_front_corner(self):
+        from as2_agent.navigation.grid50 import Scene,N
+        from as2_agent.navigation.side63 import SideStep
+        from as2_agent.inspection.semantic85 import project_fixed
+        from path6 import MID
+        scene=Scene(np.zeros((N,N),bool),np.ones((N,N),bool))
+        scene.live_grid62=dict(occ=[],weak=[],drops=[])
+        scene.floor63=np.ones((2*MID+1,2*MID+1),bool)
+        scene.departure85="RIGHT"
+        scene.advised_side85=True
+        row=dict(seq=1,t_s=.1,side63=True,stamp_ns=10,gap_ms=0,state="LOST",identity_check="LOST",
+                 path=dict(scan_ns=10,registered=True,twist=[0]*3,map47=dict(epoch=1),evidence19=dict(clusters=[])),
+                 mission78=dict(kind="station",confirmed=True,obstacle_source="LIDAR",lidar85=dict(stamp=10)),
+                 strips57=dict(right=dict(raw_ok58=True,points=10,stamp58=10,sign=-1)))
+        def preview():
+            plan=dict(mode="START_OVERLAP",person=[1.,0.])
+            SideStep().consider(row,scene,plan,np.zeros(3),(1,None,1),0.,approach=True,point_goal=True)
+            return plan
+        original=scene
+        scene=project_fixed(original,np.zeros(3),np.array([[.444,.138]]))
+        self.assertEqual(preview()["mode"],"PREPARE_SIDE")
+        # A partial, swept rescan can become possible before a full search turn.
+        scene=project_fixed(original,np.zeros(3),np.array([[.43,0.]]))
+        prepared=preview()
+        self.assertEqual(prepared["mode"],"PREPARE_SIDE")
+        self.assertEqual(prepared["side63"]["opened"],["rescan_left"])
+        scene.live_grid62["occ"]=[[9,3]]
+        self.assertEqual(preview()["mode"],"PREPARE_SIDE")
+        scene.live_grid62["occ"]=[[8,3]]
+        self.assertEqual(preview()["side63"]["checks"]["right"],"SIDE_OCCUPIED")
 
     def test_model_step_uses_the_existing_rear_trail_and_replans(self):
         self.checked_step([.4,.25],"BACKUP")
 
     def test_model_step_uses_fixed_forward_endpoint_and_replans(self):
         self.checked_step([-.4,.25],"FORWARD")
+
+    def test_station_side_handoff_needs_both_registrations_and_current_scan(self):
+        import time
+        from types import SimpleNamespace
+        from path6 import MID
+        h,step=self.blocked_bend()
+        self.m.revision="lab"
+        self.m.rear_atlas85=SimpleNamespace(distance=np.ones((120,120)),lo=np.array([-60,-60]),
+                    fine_grid=(np.zeros((300,300),np.int8),np.array([-150,-150])))
+        self.m.previous_floor85=dict(revision="lab",host=time.monotonic(),stamp=1,
+                    pose=[0.,.18,0.],odom=[0.,0.,0.],start_odom=[0.,0.,0.],
+                    samples=[[x*.05,y*.05,1.] for x in range(-10,11) for y in range(-7,-3)])
+        def uncovered(row,world):
+            h.recovery_scan(row,world)
+            world.floor[:,:MID-4]=False
+            for name in ("floor","floor50"):
+                if name not in row["map17"]:continue
+                row["map17"][name]=[c for c in row["map17"].get(name,[]) if c[1]>=-4]
+            row["path"]["map47"]["side63"]=[]
+        for _ in range(10):
+            step([.4,.25],uncovered)
+            self.assertFalse(any(h.guard.last))
+        self.m.previous_floor85["samples"].extend([[x*.05,y*.05,1.] for x in range(-10,11) for y in range(-12,-7)])
+        for _ in range(12):
+            step([.4,.25],uncovered)
+            if h.guard.last[1]:break
+        self.assertLess(h.guard.last[1],0.,(h.row["nav50"].get("side63"),h.row["seek57"]["phase"]))
+        self.assertEqual(h.row["nav50"]["side_strip63"]["floor_source85"],"ATLAS_RECENT")
+        def veto(row,world):
+            uncovered(row,world)
+            row["strips57"]["right"]["raw_ok58"]=False
+        step([.4,.25],veto)
+        self.assertFalse(any(h.guard.last))
 
     def test_station_route_reverse_after_handoff_with_blind_rear(self):
         from types import SimpleNamespace
@@ -3504,6 +3818,9 @@ class Runner(unittest.TestCase):
                                         atlas=Path(tmp),auto_station=True,media=pool)
             self.assertEqual(seen,[None,b'{"revision":"lab"}',None])
             self.assertEqual(export.call_count,3)
+            snapshots=list((Path(tmp)/"runs").glob("*/stopped_floor.json"))
+            self.assertEqual(len(snapshots),3)
+            self.assertTrue(all(p.read_bytes()==b'{"revision":"lab"}' for p in snapshots))
 
     def test_station_exit_reports_cue_error_and_distinguishes_motion(self):
         from as2_agent.inspection import lab85 as lab

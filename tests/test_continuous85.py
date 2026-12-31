@@ -65,13 +65,39 @@ class Handoff(unittest.TestCase):
     def test_stop_is_confirmed_before_transition(self):
         from as2_agent.inspection.continuous85 import stationary
         s=dict(active=False,auto_task=1,seq=12,cmd=[0,0,0],moving57=False,settling_for64=None,
-               fault35=None,waiting35=False,quiet85=True,t=3.)
-        self.assertTrue(stationary(s,1,12,3.05))
-        self.assertTrue(stationary(dict(s,waiting35=True,wait_reason45="STATION_SETTLE"),1,12,3.05))
+               fault35=None,waiting35=False,quiet85=True,t=3.,stopped_for85="OBSERVED")
+        self.assertTrue(stationary(s,1,12,3.05,"OBSERVED"))
+        self.assertTrue(stationary(dict(s,waiting35=True,wait_reason45="STATION_SETTLE"),1,12,3.05,"OBSERVED"))
         for k,v in dict(active=True,auto_task=None,seq=11,cmd=[.2,0,0],moving57=True,
-                        settling_for64='BRAKING',fault35='FAULT',waiting35=True,quiet85=False,t=2.).items():
-            self.assertFalse(stationary(dict(s,**{k:v}),1,12,3.05),k)
-        self.assertFalse(stationary({},1,12,3.05))
+                        settling_for64='BRAKING',fault35='FAULT',stopped_for85="DEFERRED",quiet85=False,t=2.).items():
+            self.assertFalse(stationary(dict(s,**{k:v}),1,12,3.05,"OBSERVED"),k)
+        self.assertFalse(stationary({},1,12,3.05,"OBSERVED"))
+
+    def test_guard_only_acknowledges_current_terminal_zero_after_stop(self):
+        from as2_agent.app.drive56 import Guard
+        from tests17 import sample
+        c=Guard(Mock(),Mock(),lambda:23.,auto_follow=True)
+        c.service=Mock()
+        c.service.block.return_value=""
+        c.wait34=((1,1),21.)
+        c.wait_reason45="TURN_BLOCKED"
+        c.state(sample(23.))
+        c.frame=dict(task=1,seq=3089,cmd=[0,0,0],why="OBSERVED",valid=False,t=22.9)
+        for key,value in dict(verify=22.9,stop_retry_at=23.1,need_stop=True,active=True,
+                              pending=1,fault="STOP_UNVERIFIED",auto_task=None,
+                              wait_reason45="STOP_RPC_TIMEOUT",last=(.1,0,0)).items():
+            with patch.object(c,key,value):
+                self.assertIsNone(c.stopped_for85(23.),key)
+        for key,value in dict(task=2,valid=True,cmd=[.1,0,0],why="TURN_BLOCKED").items():
+            with patch.dict(c.frame,{key:value}):
+                self.assertIsNone(c.stopped_for85(23.),key)
+        self.assertIsNone(c.stopped_for85(24.))
+        self.assertEqual(c.stopped_for85(23.),"OBSERVED")
+        self.assertEqual(c.wait_reason45,"TURN_BLOCKED")
+        self.assertEqual(c.hits,0)
+        self.assertIsNotNone(c.wait34)
+        c.service.block.return_value="NEED_LOW"
+        self.assertIsNone(c.stopped_for85(23.))
 
     def test_cancel_while_reviewing_never_starts_return(self):
         calls=[]
@@ -127,8 +153,85 @@ class VisitProtocol(unittest.TestCase):
         self.tap.mission.outcome="OBSERVED"
         self.tap.mission.result.return_value=dict(station="CART-C",outcome="OBSERVED")
         self.tap.panel.screen=dict(auto_task=1,active=False,waiting35=True,wait_reason45="STATION_SETTLE",
-                                   quiet85=True,seq=14,cmd=[0,0,0],moving57=False)
+                                   quiet85=True,seq=14,cmd=[0,0,0],moving57=False,stopped_for85="OBSERVED")
         self.assertTrue(self.handoff.arrived(self.tap.mission))
+
+    def test_ext_b_historical_turn_block_does_not_block_completed_observation(self):
+        s=self.tap.panel.screen
+        s.update(why="WAIT_FRESH",wait_reason45="TURN_BLOCKED",stopped_for85=None)
+        self.tick()
+        self.tap.mission.save_samples.assert_not_called()
+        s.update(stopped_for85="OBSERVED")
+        self.tick()
+        self.assertTrue(self.handoff.published)
+        self.tap.mission.save_samples.assert_called_once()
+        self.c.publish(self.root/"next1.json",{})
+        s.update(stopped_for85=None)
+        self.tick()
+        self.tap.pool.submit.assert_not_called()
+        s.update(stopped_for85="OBSERVED")
+        self.tick()
+        self.tap.pool.submit.assert_called_once()
+        self.tap.panel.send.assert_not_called()
+
+    def test_timeout_records_which_wait_failed(self):
+        self.tap.panel.screen.update(stopped_for85=None,settling_for64="TURN_BLOCKED")
+        self.handoff.hold-=21
+        self.tick()
+        self.assertTrue(self.tap.done)
+        self.assertEqual(self.tap.mission.outcome,"TIMEOUT")
+        self.assertEqual(self.handoff.timeout["phase"],"STOP_CONFIRMATION")
+        self.assertIn("停稳",lab.station_reason(dict(outcome="TIMEOUT",timeout85=self.handoff.timeout)))
+        self.tap.panel.cancel.assert_called_once()
+        self.tap.pool.submit.assert_not_called()
+
+    def test_arrival_deadline_and_grant_deadline_are_separate(self):
+        import time
+        self.handoff.start=time.monotonic()-301
+        self.handoff.hold=self.handoff.start+299
+        self.tick()
+        self.tap.mission.save_samples.assert_called_once()
+        self.assertFalse(self.tap.done)
+        self.handoff.hold-=20
+        self.tick()
+        self.assertTrue(self.tap.done)
+        self.assertEqual(self.handoff.timeout["phase"],"NEXT_GRANT")
+        self.tap.pool.submit.assert_not_called()
+        self.assertTrue((self.root/"arrived0.json").exists())
+
+    def test_unfinished_leg_still_times_out_at_leg_limit(self):
+        import time
+        self.handoff.start=time.monotonic()-301
+        self.handoff.hold=None
+        self.tap.mission.outcome=None
+        self.tick()
+        self.assertTrue(self.tap.done)
+        self.assertEqual(self.handoff.timeout["phase"],"TRAVEL")
+        self.tap.mission.save_samples.assert_not_called()
+
+    def test_drive_fault_precedes_handoff_timeout(self):
+        self.tap.panel.screen.update(fault35="STOP_UNVERIFIED")
+        self.handoff.hold-=21
+        self.tick()
+        self.assertEqual(self.tap.mission.outcome,"DRIVE_FAULT")
+        self.assertIsNone(self.handoff.timeout)
+        self.tap.mission.save_samples.assert_not_called()
+        self.tap.panel.cancel.assert_called_once()
+
+    def test_parent_keeps_published_result_on_next_leg_timeout(self):
+        detail=dict(phase="NEXT_LOAD",hold_s=20.01)
+        prior=dict(operation="visit",station="CART-C",revision="r",outcome="TIMEOUT",timeout85=detail)
+        patrol=Mock(index=2,stations=["CART-C","ROBOT-C","HOME"])
+        patrol.scratch.return_value=str(self.root)
+        patrol.visit.return_value=(0,dict(mission78=prior,preview=False),"a"*32,self.root)
+        with patch.object(sys.stdin,"isatty",return_value=True),patch.object(lab,"authorize",return_value="full"):
+            frames,info=lab.station_session(dict(revision="r"),"ROBOT-C","visit","mock",0,live=True,patrol=patrol)
+            self.assertEqual(frames,[])
+            self.assertEqual(info,dict(station="ROBOT-C",outcome="TIMEOUT",timeout85=detail))
+            self.assertIn("加载下一站",lab.station_reason(info))
+            prior["station"]="MEETING-C"
+            with self.assertRaisesRegex(RuntimeError,"任务记录"):
+                lab.station_session(dict(revision="r"),"ROBOT-C","visit","mock",0,live=True,patrol=patrol)
 
     def tick(self):
         import time

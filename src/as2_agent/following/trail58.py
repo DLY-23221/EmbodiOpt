@@ -1,12 +1,13 @@
-"""Select one rear strip per retreat. Only live hazards and localization can invalidate it."""
+"""Select a supported retreat before motion and keep its endpoint bound to the leg."""
 
+from copy import copy
 import time
 import numpy as np
 from scipy.spatial import cKDTree
 from as2_agent.navigation.grid50 import D, M, rot, wrap, rounded
 from terrain37 import MAX_AGE_S
-from as2_agent.navigation.proof57 import tail_coverage58, tail_extent58, tiny_other64
-from as2_agent.navigation.tune63 import REVERSE_DISTANCE, REVERSE_PROBE, REVERSE_SHORT_PROBE, TARGET_CONF, reverse_reach
+from as2_agent.navigation.proof57 import tail_coverage58, tail_extent58, tail_span58, tiny_other64
+from as2_agent.navigation.tune63 import REVERSE_DISTANCE, REVERSE_PROBE, REVERSE_SHORT_PROBE, TARGET_CONF, reverse_reach, reverse_vx
 from scene55 import box_ok, finite
 
 REAR = np.array([(x, y) for x in range(-13, -7) for y in range(-5, 6)])
@@ -16,6 +17,7 @@ BRAKE_ROWS = np.array([(x, y) for x in range(-tail_extent58(REVERSE_PROBE), -13)
 
 
 PROBE85 = np.vstack((REAR[OUTSIDE], BRAKE_ROWS))
+SHORT_PROBES = (REVERSE_SHORT_PROBE, .17, .12, .07)
 
 
 def stopped_floor(live, pose, odom, t, stamp, revision):
@@ -40,7 +42,7 @@ def stopped_floor(live, pose, odom, t, stamp, revision):
                 samples=np.column_stack((xy[keep], ages)).tolist())
 
 
-def _carry(prev, pose, odom, stamp, revision, audit, world):
+def _carry(prev, pose, odom, stamp, revision, audit, world, strip):
     if not prev or prev.get("revision") != revision:
         return None
     try:
@@ -73,7 +75,7 @@ def _carry(prev, pose, odom, stamp, revision, audit, world):
     # odometry. This transform is only for ground, never a pose correction.
     yaw = old[0,2] + wrap(new[1,2]-old[1,2])
     origin = old[0,:2] + (new[1,:2]-old[1,:2]) @ rot(old[1,2]) @ rot(old[0,2]).T
-    via = PROBE85*D @ rot(yaw).T + origin
+    via = strip*D @ rot(yaw).T + origin
     delta = np.linalg.norm(via-world, axis=1).max()
     audit["alignment_m"] = round(float(delta), 4)
     if delta > REVERSE_PROBE or abs(wrap(yaw-new[0,2])) > np.deg2rad(5):
@@ -94,33 +96,42 @@ def _known(route, world):
     return (route.distance[tuple(coarse.T)] > 0) & (fine[tuple(detail.T)] == 0)
 
 
-def atlas_rear(live, route, pose, odom, stamp, revision, prev, *, epoch=None):
-    """Check the whole strip on both atlas grids and against recent measurements."""
+def atlas_rear(live, route, pose, odom, stamp, revision, prev, *, epoch=None, adaptive=False):
+    return _atlas_strip(live, route, pose, odom, stamp, revision, prev, PROBE85,
+                        live.history63, epoch=epoch, adaptive=adaptive)
+
+
+def atlas_side(live, route, pose, odom, stamp, revision, prev, strip, floor, *, epoch):
+    return _atlas_strip(live, route, pose, odom, stamp, revision, prev, strip, floor, epoch=epoch)
+
+
+def _atlas_strip(live, route, pose, odom, stamp, revision, prev, strip, floor, *, epoch, adaptive=False):
+    """Require measured support on both registrations and the band between them."""
     from as2_agent.mapping.navigation99 import CELL as native
     from path6 import MID
-    audit = dict(supported=False, known=0, required=len(PROBE85), reason="ATLAS_UNKNOWN",
+    audit = dict(supported=False, known=0, required=len(strip), reason="ATLAS_UNKNOWN",
                  stamp=stamp, epoch=epoch)
     if getattr(route, "fine_grid", None) is None or not np.isfinite(pose).all():
         return audit
-    world = PROBE85*D @ rot(pose[2]).T + pose[:2]
+    world = strip*D @ rot(pose[2]).T + pose[:2]
     known = _known(route, world)
     audit["known"] = int(known.sum())
-    if not known.all():
+    if not known.all() and not adaptive:
         return audit
     veto = live.body_mask(live.revoked70 | live.occ)
     for key in ("occupied63", "warning63"):
         if hasattr(live, key):
             veto |= getattr(live, key)
-    if veto[tuple((PROBE85+MID).T)].any():
+    if veto[tuple((strip+MID).T)].any():
         return dict(audit, reason="LIVE_VETO")
     # No returns is not affirmative evidence of ground. Do not turn the static
     # atlas into simulated hits or copy its cells into the online grid.
-    carried = _carry(prev, pose, odom, stamp, revision, audit, world)
-    pts = (np.argwhere(live.history63 & ~veto)-MID)*D
+    carried = _carry(prev, pose, odom, stamp, revision, audit, world, strip)
+    pts = (np.argwhere(floor & ~veto)-MID)*D
     gap = np.full(len(world), np.inf)
     measured = np.empty_like(world)
     if len(pts):
-        gap, idx = cKDTree(pts).query(PROBE85*D)
+        gap, idx = cKDTree(pts).query(strip*D)
         measured[:] = pts[idx]
     if carried is not None:
         recent, via, origin, yaw, delta = carried
@@ -129,16 +140,31 @@ def atlas_rear(live, route, pose, odom, stamp, revision, prev, *, epoch=None):
         ij = rounded(recent)+MID
         inside = ((ij >= 0) & (ij < veto.shape)).all(axis=1)
         recent = recent[inside][~veto[tuple(ij[inside].T)]]
-        if not _known(route, band.reshape(-1,2)).all():
+        corridor = _known(route, band.reshape(-1,2)).reshape(len(band), -1).all(axis=0)
+        if not corridor.all():
             audit["previous"] = "ATLAS_GAP"
-        elif len(recent):
+        if len(recent) and (adaptive or corridor.all()):
             probes = (band-origin) @ rot(yaw)
             distance, index = cKDTree(recent).query(probes)
             worst = distance.max(axis=0)
-            use = worst < gap
+            use = (worst < gap) & corridor
             measured[use] = recent[index[0,use]]
             gap[use] = worst[use]
             audit["carried_support"] = int((use & (gap <= .075)).sum())
+    if adaptive and not (known & (gap <= .075)).all():
+        # A longer probe may lack evidence beyond the braking edge of a
+        # shorter leg. Never infer more reach from a subset of measurements.
+        for need in SHORT_PROBES:
+            take = strip[:, 0] >= -tail_extent58(need)
+            if (known[take] & (gap[take] <= .075)).all():
+                gap, measured = gap[take], measured[take]
+                audit.update(probe_m=need, known=len(gap), required=len(gap))
+                if "carried_support" in audit:
+                    audit.update(carried_support=int(use[take].sum()))
+                break
+        else:
+            if not known.all():
+                return audit
     if not np.isfinite(gap).all():
         return dict(audit, reason="NO_RECENT_GROUND")
     audit.update(recent_support=int((gap <= .075).sum()), max_gap_m=float(gap.max()))
@@ -210,7 +236,7 @@ class Trail:
         return dict(owner=owner, target=target)
 
     @staticmethod
-    def coverage(m, audit, *, short_probe=False):
+    def coverage(m, audit, *, short_probe=False, maximum=REVERSE_PROBE):
         if isinstance(m, np.ndarray):
             from path6 import MID
             pts = np.argwhere(m[MID-13:MID+1, MID-10:MID+11]) - [13, 10]
@@ -222,7 +248,7 @@ class Trail:
             audit["reason"] = "NO_MAP_SUPPORT"
             return False
         strip = REAR[OUTSIDE]
-        options = (REVERSE_SHORT_PROBE, .17, .12, .07)
+        options = SHORT_PROBES
         if len(extra):
             pts = np.vstack((pts, np.asarray(extra, float).reshape(-1, 2)))
             strip = np.vstack((strip, BRAKE_ROWS))
@@ -232,6 +258,8 @@ class Trail:
         stance = int((~OUTSIDE).sum())
         audit.update(stance_cells=stance, queried_cells=len(strip)+stance, options58=[])
         for need in options:
+            if need > maximum:
+                continue
             selected = strip[:, 0] >= -tail_extent58(need)
             holes = strip[selected & (dist > .075)].tolist()
             count = int(selected.sum()) + stance
@@ -242,6 +270,87 @@ class Trail:
             if covered:
                 return True
         audit["reason"] = "MAP_GAP"
+        return False
+
+    def _strips(self, r, s, station, audit):
+        """Offer progressively shorter, independently supported strips from one frame."""
+        short = getattr(s, "short_probe85", False)
+        maximum = REVERSE_SHORT_PROBE if short else REVERSE_PROBE
+        extra = getattr(s, "rear_floor85", None) if station else None
+        combined = None
+        if extra:
+            info = dict(extra() if callable(extra) else extra)
+            pts = info.pop("measured", None)
+            audit["atlas85"] = info
+            bound = info.get("probe_m", REVERSE_PROBE)
+            if bound not in (*SHORT_PROBES, REVERSE_PROBE):
+                audit["reason"] = "INVALID_PROBE"
+                return
+            size = int((PROBE85[:, 0] >= -tail_extent58(bound)).sum())
+            if (info.get("supported") is True and info.get("known") == size
+                    and info.get("epoch") == r["path"]["map47"]["epoch"] and info.get("stamp")
+                    and info["stamp"] == r.get("stamp_ns") == r["path"]["scan_ns"]
+                    and np.shape(pts) == (size, 2)):
+                combined = dict(rear=pts[:OUTSIDE.sum()], rear_brake63=pts[OUTSIDE.sum():])
+
+        while maximum is not None:
+            floor = {}
+            covered = self.coverage(s.history63, floor, short_probe=short, maximum=maximum)
+            # Prefer online evidence on ties. A carried strip may never extend
+            # past its own stamped probe, even when another length is tried.
+            if combined is not None and (not covered or floor["required_m"] < min(maximum, bound)):
+                trial = {}
+                if self.coverage(combined, trial, short_probe=short, maximum=min(maximum, bound)) and (
+                        not covered or trial["required_m"] > floor["required_m"]):
+                    floor = dict(trial, floor_source85="ATLAS_RECENT")
+                    covered = True
+            if not covered:
+                if not audit.get("retreat_checks85"):
+                    audit.update(floor)
+                return
+            yield floor
+            # An isolated hole can become an unsupported edge when shortened.
+            maximum = next((v for v in SHORT_PROBES if v < floor["required_m"]), None)
+
+    @staticmethod
+    def _station_sweep(s, need, length, check):
+        from as2_agent.navigation.recovery57 import linear_exit, straight
+        from follow17 import LIMIT
+        from sweep16 import trajectory
+
+        # The proposed straight command must stop inside the swept strip.
+        # Measured motion is still checked independently at dispatch.
+        vx = reverse_vx(length, need)
+        _, _, stop = trajectory((vx, 0., 0.), LIMIT)
+        check["stop_m"] = round(stop, 6)
+        if not 0 < stop <= need:
+            return "BRAKE_VETO"
+        trial = copy(s)
+        trial.rear = trial.exit57 = trial.trail58 = trial.verified_tail58 = True
+        trial.probe58 = need
+        if not linear_exit(trial, straight(trial, -need), receding=True):
+            return "SWEEP_VETO"
+        return "CLEAR"
+
+    @staticmethod
+    def _occupied(layers, station, required, progress, horizon, check):
+        for source, xy in layers:
+            hit = (xy[:, 0] <= -0.35) & (abs(xy[:, 1]) <= 0.29)
+            if source == "ATLAS" and station:
+                # Keep the original *rounded* floor edge fixed. Braking from
+                # the current pose may extend it, but does not re-snap the
+                # original grid to a moving origin. Include both cell edges.
+                tail = max(tail_extent58(required) * D - progress,
+                           tail_span58(horizon)) + D / 2
+                beyond = -xy[:, 0] > tail + D / np.sqrt(2) + 1.e-9
+                check.update(atlas_tail_m85=round(tail, 4),
+                             atlas_outside85=int((hit & beyond & (xy[:, 0] >= -.75)).sum()))
+                hit &= ~beyond
+            else:
+                hit &= xy[:, 0] >= -.75
+            if hit.any():
+                check.update(blocked_by=source, hit_xy=xy[hit][0].round(4).tolist())
+                return True
         return False
 
     def check(self, r, s, back):
@@ -269,36 +378,19 @@ class Trail:
             return reject("POSE_RESET")
         if r.get("gap_ms") is None or not 0 <= r["gap_ms"] <= 50:
             return reject("STALE_PAIR")
+        station = (r.get("mission78") or {}).get("kind") == "station"
+        selecting = station and back is None
+        progress = 0.
+        measured_stop = 0.
         if back is None:
             self.segment = self.approved = None
             audit["coverage_query63"] = True
-            extra = getattr(s, "rear_floor85", None) if (r.get("mission78") or {}).get("kind") == "station" else None
-            # HOME permits only a bounded correction. Use the same short
-            # braking profile for both live and reprojected ground.
-            short_probe = getattr(s, "short_probe85", False)
-            covered = self.coverage(s.history63, audit, short_probe=short_probe)
-            if extra:
-                info = extra() if callable(extra) else dict(extra)
-                pts = info.pop("measured", None)
-                audit["atlas85"] = info
-                # A shorter online option must not hide a fully measured
-                # strip. A failed handoff cannot grant any extra distance.
-                probe_limit = REVERSE_SHORT_PROBE if short_probe else REVERSE_PROBE
-                if ((not covered or audit["required_m"] < probe_limit)
-                        and info.get("supported") is True and info.get("known") == len(PROBE85)
-                        and info.get("epoch") == m["epoch"] and info.get("stamp")
-                        and info["stamp"] == r.get("stamp_ns") == r["path"]["scan_ns"]
-                        and np.shape(pts) == (len(PROBE85), 2)):
-                    combined = dict(rear=pts[:OUTSIDE.sum()], rear_brake63=pts[OUTSIDE.sum():])
-                    trial = {}
-                    if self.coverage(combined, trial, short_probe=short_probe) and (
-                            not covered or trial["required_m"] > audit["required_m"]):
-                        audit.update(trial, floor_source85="ATLAS_RECENT")
-                        covered = True
-            if not covered:
-                return reject(audit["reason"])
-            audit.update(coverage_seq63=r["seq"], locked63=False)
-            need = audit["required_m"]
+            strips = self._strips(r, s, station, audit)
+            floor = next(strips, None)
+            if floor is None:
+                return False
+            audit.update(floor, coverage_seq63=r["seq"], locked63=False)
+            need = floor["required_m"]
         else:
             segment = getattr(self, "segment", None)
             owner = getattr(s, "retreat_owner63", r.get("target_id"))
@@ -309,7 +401,15 @@ class Trail:
             if audit.get("floor_source85") == "ATLAS_RECENT" and not getattr(s, "rear_floor85", None):
                 return reject("POSE_RESET")
             dist = float((pose[:2] - back[0]) @ back[1])
-            need = reverse_reach(back[2] - max(0., dist), audit["required_m"])
+            progress = max(0., dist)
+            required = audit["required_m"]
+            need = reverse_reach(back[2] - progress, required)
+            if station:
+                measured_stop = getattr(s, "reverse_stop85", None)
+                if measured_stop is None or not np.isfinite(measured_stop):
+                    # No measured braking horizon means no credit for progress.
+                    progress = 0.
+                    measured_stop = required
 
         # A map cell may not clear a current warning, confirmed wall or unconfirmed object in the strip.
         for k in ("weak", "drops", "occ"):
@@ -326,29 +426,36 @@ class Trail:
         if atlas is not None:
             _, fixed, angle = atlas
             layers.append(("ATLAS", fixed @ rot(s.yaw + angle)))
-        for source, xy in layers:
-            hit = (xy[:, 0] >= -0.75) & (xy[:, 0] <= -0.35) & (abs(xy[:, 1]) <= 0.29)
-            if (source=="ATLAS" and hit.any() and (r.get("mission78") or {}).get("kind")=="station"
-                    and audit["required_m"] < REVERSE_PROBE):
-                # The short leg has a shorter speed-limited stopping strip.
-                # Keep the entire proved strip for the leg, including the
-                # outer ground cell and any rotated atlas square touching it.
-                # Live/rolling vetoes and the independent sweep stay intact.
-                tail=(tail_extent58(audit["required_m"])+.5)*D
-                edge=tail+D/np.sqrt(2)
-                beyond=hit & (-xy[:,0]>edge+1.e-9)
-                audit.update(atlas_tail_m85=round(tail,4),atlas_outside85=int(beyond.sum()))
-                hit &= ~beyond
-            if hit.any():
-                audit.update(blocked_by=source, hit_xy=xy[hit][0].round(4).tolist())
-                return reject("MAP_OCCUPIED")
-        if (
-            direct.get("raw_ok58") is not True
-            or direct.get("stamp58") != r["path"]["scan_ns"]
-        ):
-            return reject(
-                "SCAN_UNVERIFIED" if "raw_ok58" not in direct else "REAR_RETURN"
-            )
+        if (direct.get("raw_ok58") is not True
+                or direct.get("stamp58") != r["path"]["scan_ns"]):
+            return reject("SCAN_UNVERIFIED" if "raw_ok58" not in direct else "REAR_RETURN")
+
+        while True:
+            required = audit["required_m"]
+            length = min(REVERSE_DISTANCE, round(required - .02, 6),
+                         getattr(s, "reverse_limit85", REVERSE_DISTANCE))
+            check = {}
+            status = "CLEAR"
+            if self._occupied(layers, station, required, progress, max(need, measured_stop), check):
+                status = "MAP_OCCUPIED"
+            elif selecting:
+                status = self._station_sweep(s, need, length, check)
+            if selecting:
+                audit.setdefault("retreat_checks85", []).append(
+                    dict(check, probe_m=need, limit_m=length, status=status))
+                # Shortening cannot clear a live/rolling hazard. A moving
+                # leg never enters this loop a second time or changes anchors.
+                if check.get("blocked_by") == "ATLAS" or status in ("SWEEP_VETO", "BRAKE_VETO"):
+                    shorter = next(strips, None)
+                    if shorter is not None:
+                        audit.pop("floor_source85", None)
+                        audit.update(shorter)
+                        need = shorter["required_m"]
+                        continue
+            audit.update(check)
+            if status != "CLEAR":
+                return reject(status)
+            break
         audit.update(
             source="ONLINE_MAP",
             reason="SUPPORTED",
@@ -362,8 +469,7 @@ class Trail:
         s.trail58 = True
         s.probe58 = need
         s.verified_tail58 = True
-        s.trail_limit58 = min(REVERSE_DISTANCE, round(audit["required_m"] - 0.02, 6),
-                              getattr(s, "reverse_limit85", REVERSE_DISTANCE))
+        s.trail_limit58 = length
         audit["limit_m"] = s.trail_limit58
         if back is None:
             owner = getattr(s, "retreat_owner63", r.get("target_id"))

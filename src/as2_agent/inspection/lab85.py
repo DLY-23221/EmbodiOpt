@@ -178,6 +178,8 @@ def make_station(cfg,a):
             previous=a.lab_scratch/"previous_floor.json"
             if previous.is_file():
                 station.previous_floor85=json.loads(previous.read_text())
+                print("收到上一段停稳地面记录",len(station.previous_floor85.get("samples",[])),
+                      "格，使用前复核时效、定位和实时占用。",flush=True)
             from as2_agent.inspection.atlas_ui85 import PatrolLayer
             station.display_atlas=PatrolLayer(snap,goal)
             if (a.lab_scratch/"recovery.enabled").is_file():
@@ -199,11 +201,11 @@ def make_station(cfg,a):
                 # An unrelated broken door record cannot authorize crossing or
                 # disable navigation between two exterior stations.
                 try:
-                    station.exit_template=meeting_visit(a.cart_atlas,ref)
+                    station.exit_template=meeting_visit(a.cart_atlas,ref,exit_only=True)
                 except (OSError,KeyError,ValueError,TypeError,IndexError):
                     print("门口记录未通过复核，本段仅允许从室外起步。",flush=True)
             if station.meeting:
-                print("会议室巡检。核对门口和玻璃门，通行条件满足后将入室检查两个座位区。",flush=True)
+                print("会议室巡检。门外取景并复核通行，进门后只拍右侧，结合两组照片判断。",flush=True)
     return station
 
 
@@ -305,6 +307,10 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
         result=summary["mission78"]
         if patrol and result["station"]!=station and result["outcome"]=="CANCELLED":
             return [],dict(station=station,outcome="CANCELLED",cancel_source85=result.get("cancel_source85"))
+        if (patrol and result["station"]!=station and result["outcome"]=="TIMEOUT"
+                and (result.get("timeout85") or {}).get("phase") in ("NEXT_GRANT","NEXT_LOAD")
+                and patrol.index>=2 and patrol.stations[patrol.index-2]==result["station"]):
+            return [],dict(station=station,outcome="TIMEOUT",timeout85=result["timeout85"])
         if (result["operation"]!=operation or result["station"]!=station
                 or result["revision"]!=data["revision"] or summary["preview"]!= (not live)):
             raise RuntimeError("任务记录与本次请求不一致。")
@@ -343,6 +349,12 @@ def station_session(data,station,operation,interface,domain,live=False,*,atlas=N
         if (key and result["outcome"]=="OBSERVED" and frames and not result.get("sample_error")
                 and saved.is_file()):
             _last_floor85=(key,saved.read_bytes())
+            # Replay-only snapshot. A live visit uses the one-shot in-memory handoff above.
+            try:
+                with open(folder/"stopped_floor.json","xb",opener=lambda p,flags:os.open(p,flags,0o600)) as f:
+                    f.write(_last_floor85[1])
+            except OSError as exc:
+                print("未保存离线地面快照，当前交接记录仍有效。",exc,flush=True)
         return frames,result
 
 
@@ -365,6 +377,13 @@ def run_round(folder,zones,revision,acquire,judge,*,room_check="both"):
 
 def station_reason(info):
     outcome=info.get("outcome","")
+    if outcome=="TIMEOUT" and info.get("timeout85"):
+        detail=info["timeout85"]
+        if detail["phase"]=="TRAVEL":
+            return f"本站导航超时，已用 {detail['leg_s']:.1f} 秒"
+        stage={"STOP_CONFIRMATION":"等待运控确认停稳","NEXT_GRANT":"等待下一站授权",
+               "NEXT_LOAD":"加载下一站任务"}.get(detail["phase"],"等待交接")
+        return f"{stage}超时，已等待 {detail['hold_s']:.1f} 秒"
     if outcome=="TASK_STOP":
         return "持续受阻，本机模型建议结束本轮，已停止"
     if outcome=="CANCELLED":
@@ -383,7 +402,7 @@ def station_reason(info):
     if outcome=="RETREAT_BLOCKED":
         return "倒车达到执行上限，停稳后重新规划 30 秒仍未能恢复运动，已停止"
     if outcome=="HOME_ADJUST_BLOCKED":
-        return "返程转向后再次偏出返回区，后退和侧移均无已验证方案，已停止重复掉头"
+        return "转向后偏出返回区，当前没有通过复核的短步修正，已停止以免反复掉头"
     if outcome=="DOOR_UNVERIFIED":
         return "起点靠近门槛，未能核准门框或继续向门外退让，已停止"
     if outcome=="EXIT_UNVERIFIED":
@@ -536,7 +555,7 @@ def _run_round(journal,acquire,judge,*,go_home=None,exit_capable=False,reviews=N
                 if patrol:patrol.abort()
                 drain()
                 stops=meta.get("visits") or []
-                reason=station_reason(stops[-1]) if stops and outcome in ("CANCELLED","LOCALIZATION_LOST","EXIT_BLOCKED","EXIT_UNVERIFIED","DOOR_UNVERIFIED","RETREAT_BLOCKED","TASK_STOP") else outcome
+                reason=station_reason(stops[-1]) if stops and outcome in ("CANCELLED","LOCALIZATION_LOST","EXIT_BLOCKED","EXIT_UNVERIFIED","DOOR_UNVERIFIED","RETREAT_BLOCKED","TASK_STOP","TIMEOUT") else outcome
                 journal.record(zone,dict(count=None,status="UNREACHED",reason=reason or "未取得现场观测",visit=meta))
                 if loop:
                     loop.result(zone,journal.events[-1]["result"])
@@ -648,7 +667,9 @@ def decide(zone,frames,model,detector,data=None,view_cache=None,*,room_check="bo
     required=()
     available=set()
     if zone=="MEETING" and data:
-        required=("MEETING-L","MEETING-R")
+        from as2_agent.inspection.assets85 import MEETING_PATROL,MEETING_SURVEY
+        paired=entered and not any(f.get("station")=="MEETING-L" for f in frames)
+        required=MEETING_PATROL if paired else MEETING_SURVEY[1:]
         # An uncalibrated or exterior side view cannot clear an interior sector.
         available={k for k in required if k in data["stations"] and sem.in_room(data,data["stations"][k])}
     if zone=="MEETING":
@@ -880,7 +901,9 @@ def inspection(zones,model,video,*,move=False,manual=False,resume=None,preview=T
                 for frame in batch:
                     if frame["station"]=="MEETING-C":
                         frame["lidar_door"]=room["state"]
-            entered=bool(room and room.get("state")=="OPEN" and len(batch)==9)
+            # The station verifier above already checked the view sequence,
+            # poses and timestamps against the selected patrol or survey.
+            entered=bool(room and room.get("state")=="OPEN" and info["outcome"]=="OBSERVED")
             if room and info["outcome"]=="EXTERIOR_ONLY":
                 from as2_agent.inspection.meeting85 import describe
                 cache[zone]={}
@@ -1096,6 +1119,8 @@ def agent_task(agent,command,*,proposal=None,offline_start=None,first_reply=None
             return record
         if not site:
             loop=TaskLoop(agent.model,command,[],True,ordered=True)
+            if isinstance(getattr(agent,"out",None),(str,os.PathLike)) and Path(agent.out).is_dir():
+                loop.path=Path(agent.out)/"decisions.jsonl"
             with supervising(loop):
                 result=agent_return_home(agent)
             loop.halted("HOME",result["outcome"])

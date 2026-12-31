@@ -673,6 +673,181 @@ class Mission(_VisitFixture,unittest.TestCase):
                 self.step(configure=self.configure)
         self.assertTrue(retry.called)
 
+    def test_right_patrol_follows_shifted_goal_and_saves_two_bursts(self):
+        from as2_agent.inspection import lab85
+        from as2_agent.agent.memory import room_evidence
+        import tempfile
+        m=self.m
+        original=m.meeting
+        self.leaf=False
+        m.meeting=type(original)(self.data,original.grid,original.lo,original.path,patrol=True)
+        m.meeting.anchor=original.anchor
+        expected=[1.64,-.20,-.24]
+        np.testing.assert_allclose(m.meeting.entry_plan[-1],expected)
+        self.assertEqual(self.data["stations"]["MEETING-R"],[1.64,0.,-.24])
+        self.run_until(lambda:m.meeting.index or m.outcome,70)
+        self.assertEqual(m.meeting.station,"MEETING-R")
+        np.testing.assert_allclose(m.point_visit.goal_xy,expected[:2])
+        self.run_until(lambda:m.outcome,240)
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",6))
+        out=m.result()
+        self.assertEqual(out["room85"]["views"],["MEETING-C","MEETING-R"])
+        np.testing.assert_allclose(out["room85"]["indoor_goal"],expected)
+        self.assertEqual(room_evidence(out),"INDOOR_SAMPLES")
+        with tempfile.TemporaryDirectory() as tmp:
+            m.sample_dir=Path(tmp)
+            m.save_samples(m.sample_dir)
+            batch=[]
+            for f in sorted(m.sample_dir.glob("*.npz")):
+                with np.load(f,allow_pickle=False) as s:
+                    batch.append(dict(station=str(s["view"]),pose=s["pose"].tolist(),sensor_time=int(s["stamp_ns"]),
+                                      captured_at="test",jpeg=s["jpeg"].tobytes()))
+        self.assertEqual([f["station"] for f in batch],["MEETING-C"]*3+["MEETING-R"]*3)
+        def valid():
+            return lab85.station_arrival(batch,out,m.goal_pose,m.label,data=self.data)
+        self.assertIsNotNone(valid())
+        batch[-1]["pose"]=[1.64,.24,-.24]
+        self.assertIsNone(valid())
+        batch[-1]["pose"]=expected
+        batch[3]["station"]="MEETING-L"
+        self.assertIsNone(valid())
+        batch[3]["station"]="MEETING-R"
+        batch[3]["sensor_time"]=batch[2]["sensor_time"]
+        self.assertIsNone(valid())
+
+    def setup_patrol_room(self):
+        # Real station transformed into the test door frame.
+        from as2_agent.inspection.meeting85 import MeetingVisit
+        polygon=[[.67,.525],[.67,-5.725],[6.72,-5.725],[6.72,.525]]
+        self.data["zones"]["MEETING"]["polygon"]=polygon
+        self.m.point_visit.room=np.array(polygon)
+        self.data["stations"]["MEETING-R"]=[.67+1.2166,-.4502,-.9988]
+        m=self.m
+        old=m.meeting
+        m.meeting=MeetingVisit(self.data,old.grid,old.lo,old.path,patrol=True)
+        m.meeting.anchor=old.anchor
+
+    def test_right_patrol_map_bends_at_the_sill(self):
+        self.setup_patrol_room()
+        path=self.m.meeting.entry_plan
+        near=path[(path[:,0]>.72)&(path[:,0]<.87)]
+        self.assertTrue(len(near))
+        self.assertLess(near[-1,2],-.10)
+
+    def test_right_patrol_steers_before_the_rear_clears_without_unlocking_recovery(self):
+        self.leaf=False
+        self.setup_patrol_room()
+        m,h=self.m,self.harness
+        self.run_until(lambda:h.xy[0]>=.67,130)
+        turns=[]
+        for _ in range(50):
+            self.step(configure=self.configure)
+            if h.xy[0]>.98 or m.outcome:
+                break
+            if h.row["nav50"].get("result")=="ENTRY_ARC" and h.guard.last[0]>0:
+                self.assertLess(h.guard.last[2],-.03)
+                self.assertTrue(m.motion_scene.protected_door85)
+                self.assertFalse(getattr(m.motion_scene,"past_sill85",False))
+                self.assertIsNone(m.route80.local.passage.narrow)
+                turns.append(h.xy[0]-.67)
+        self.assertTrue(turns)
+        self.assertLess(turns[0],.12)
+        self.assertLess(h.yaw,-.13)
+        self.run_until(lambda:m.outcome,220)
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",6))
+
+    def test_entry_steering_waits_for_both_sills_and_regular_crossing_proof(self):
+        self.setup_patrol_room()
+        room,door=self.m.meeting,self.m.door_view
+        room.index=1
+        room.state="OPEN"
+        door.centre=door.mid-.06*door.out
+        scan=dict(state="PARTIAL_FRAME",through_cells=20,through_span_m=.25)
+        pose=np.array([.78,0.,0.])
+        self.assertIsNotNone(room.entry_jambs(door,pose,scan))
+        self.assertIsNone(room.entry_jambs(door,np.array([.70,0.,0.]),scan))
+        for update in (dict(panel=True),dict(state="NO_SCAN"),dict(state="BLOCKED"),
+                       dict(through_cells=0),dict(through_span_m=.1)):
+            self.assertIsNone(room.entry_jambs(door,pose,dict(scan,**update)))
+        room.forward=dict(envelope_m=.38)
+        self.assertIsNone(room.entry_jambs(door,pose,scan))
+
+    def test_entry_arc_rechecks_rear_corner_current_hits_and_ground(self):
+        from as2_agent.inspection.door_arc85 import entry_bend
+        from tests65 import scene
+        from path6 import MID,N
+        live=scene([])
+        live.occupied63=np.zeros((N,N),bool)
+        live.warning63=np.zeros_like(live.occupied63)
+        posts=np.array([[0.,.4],[0.,-.4]])
+        target=np.array([1.2,-.65])
+        self.assertLess(entry_bend(live,target,posts,1.),0.)
+        self.assertIsNone(entry_bend(live,target,np.array([[-.3,.22]]),1.))
+        for mask in (live.occupied63,live.warning63):
+            mask[MID+12,MID]=True
+            self.assertIsNone(entry_bend(live,target,posts,1.))
+            mask.fill(False)
+        live.unknown=np.array([[.62,0.]])
+        self.assertIsNone(entry_bend(live,target,posts,1.))
+
+    def test_patrol_follows_right_turn_until_reaching_the_camera_area(self):
+        self.leaf=False
+        self.setup_patrol_room()
+        m=self.m
+        self.run_until(lambda:m.outcome,240)
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",6))
+        self.assertLess(self.harness.xy[1],-.35)
+        self.assertLess(abs(self.harness.yaw+.9988),.18)
+
+    def test_right_patrol_checks_near_and_far_sweeps_with_open_leaf(self):
+        from path6 import MID
+        self.setup_patrol_room()
+        m=self.m
+        def confirmed(r,g):
+            self.configure(r,g)
+            cells=(np.argwhere(g.occupied)-MID).tolist()
+            r["map17"].update(occ=cells,weak=[],drops=[])
+            g.diag["evidence19"].update(confirmed=cells,clusters=[
+                dict(decision="CONFIRMED",points=350,count=10,cells=cells,
+                     centre_mm=[0,0,300],kind42="BULK",sign=1)])
+        streak=0
+        for _ in range(320):
+            self.step(configure=confirmed)
+            if m.outcome:
+                break
+            r=self.harness.row
+            rejected=(r["seek57"]["phase"]=="ROUTE_BLOCKED" and r["nav50"].get("result")=="INDOOR_ARC")
+            streak=streak+1 if rejected else 0
+            self.assertLess(streak,5)
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",6))
+
+    def test_door_and_right_photos_both_inform_the_room_result(self):
+        from tests_inspect85 import frame,item
+        from as2_agent.inspection import lab85
+        def sample(site,i,*objects):
+            image=np.full((108,192,3),i,np.uint8)
+            image[:,::2]+=12
+            return frame(*objects,station=site,image=image,sensor_time=i,
+                         lidar_door="OPEN" if site=="MEETING-C" else "UNKNOWN")
+        def check(door,inside,task="both"):
+            with patch.object(lab85,"room_config",return_value={}),patch("as2_agent.agent.meeting_skill.active",return_value=""):
+                return lab85.decide("MEETING",door+inside,None,None,self.data,entered=True,room_check=task)
+        c=[sample("MEETING-C",k) for k in (180,181,182)]
+        r=[sample("MEETING-R",k) for k in (183,184,185)]
+        result=check(c,r)
+        self.assertEqual((result["door"],result["people"],result["light"]),("OPEN","NOT_SEEN","ON"))
+        self.assertEqual(len(result["room_samples"]),6)
+        self.assertEqual(check(c[:1],r)["people"],"UNKNOWN")
+        self.assertEqual(check(c,r[:1])["people"],"UNKNOWN")
+        dark=[sample("MEETING-C",k) for k in (50,51,52)]
+        self.assertEqual(check(dark,r,"light")["light"],"UNKNOWN")
+        c[0]=sample("MEETING-C",180,item(4,"person",inside=False))
+        self.assertEqual(check(c,r)["people"],"NOT_SEEN")
+        c[0]=sample("MEETING-C",180,item(4,"person",inside=True))
+        self.assertEqual(check(c,r,"people")["people"],"PRESENT")
+        r[0]=sample("MEETING-R",183,item(4,"person",inside=True))
+        self.assertEqual(check(dark,r)["people"],"PRESENT")
+
     def test_room_stops_at_three_views_and_checks_their_timestamps(self):
         from as2_agent.inspection import lab85
         from as2_agent.inspection.meeting85 import ROOM
@@ -724,6 +899,326 @@ class Mission(_VisitFixture,unittest.TestCase):
         self.assertTrue(m.door_view.restore(dict(along_m=0.,depth_m=0.,width_m=.8,frames=3)))
         m.meeting.anchor=dict(accepted=True,shift_m=[0.,0.])
 
+    def test_turn_translation_uses_observed_odometry_not_model_speed(self):
+        from as2_agent.inspection.turn_recovery85 import PivotTravel
+        from as2_agent.navigation.grid50 import rot
+        tracker=PivotTravel()
+        pose=np.array([2.,3.,-2.95])
+        for i in range(16):
+            pose[2]=np.arctan2(np.sin(pose[2]-.035),np.cos(pose[2]-.035))
+            note=tracker.update(pose,(i+1)*100_000_000,-.18)
+        self.assertEqual(note["forward_m"],0.)
+        start=pose.copy()
+        for i in range(20):
+            pose[:2]+=.005*rot(pose[2])[:,0]
+            pose[2]-=.015
+            note=tracker.update(pose,(i+17)*100_000_000,-.18)
+        self.assertAlmostEqual(note["forward_m"],(pose[:2]-start[:2])@rot(pose[2])[:,0],places=4)
+        self.assertIsNone(tracker.update(pose,4_700_000_000,None))
+        self.assertEqual(tracker.forward,0.)
+
+    def test_pivot_counts_coasting_without_starting_a_new_turn(self):
+        from as2_agent.inspection.turn_recovery85 import PivotTravel
+        tracker=PivotTravel()
+        tracker.update(np.zeros(3),100_000_000,.18)
+        tracker.update(np.array([.13,0.,0.]),200_000_000,.18)
+        # No fresh turn acknowledgement. Count 3 cm of coast against
+        # the clearance step, but do not authorize a new reverse request.
+        self.assertIsNone(tracker.update(np.array([.16,0.,0.]),300_000_000,None))
+        self.assertAlmostEqual(tracker.forward,.16)
+        self.assertIsNone(tracker.update(np.array([.19,0.,0.]),800_000_000,None))
+        self.assertEqual(tracker.forward,0.)
+
+    def drift_inside(self,*,veto=False,missing=False,rear_from=None,recoil=0.):
+        from as2_agent.navigation.grid50 import rot
+        self.start_inside()
+        self.start_outside(2.08,.12,.25)
+        h=self.harness
+        def configure(row,world):
+            self.configure(row,world)
+            if rear_from is not None:
+                world.floor[:MID]=False
+                row["map17"]["floor"]=[v for v in row["map17"]["floor"] if v[0]>0]
+                row["path"]["map47"].update(rear=[[x,y] for x in range(rear_from,-7)
+                                                   for y in range(-5,6)],rear_brake63=[])
+            if not missing:
+                row["map17"].update(occ=(np.argwhere(world.occupied)-MID).tolist(),weak=[],drops=[])
+            if h.guard.last[2] and not any(h.guard.last[:2]):
+                row["applied_turn61"]=h.guard.last[2]
+            if veto:
+                row["strips57"]["rear"]["raw_ok58"]=False
+        records=[]
+        for i in range(100):
+            yaw=h.yaw
+            self.step(configure=configure)
+            turn=h.guard.last[2]
+            if turn and not any(h.guard.last[:2]):
+                h.xy+=.0052*rot(yaw)[:,0]
+            diag=h.row["seek57"]
+            records.append((diag,h.row["nav50"].copy(),h.row.get("rear58",{}),h.guard.last[:]))
+            status=diag.get("exit_drift85",{}).get("status")
+            if status=="BRAKE" and recoil:
+                h.xy-=recoil*rot(h.yaw)[:,0]
+                recoil=0.
+            if status in ("VETO","COMPLETE","CANCELLED"):
+                break
+        return records
+
+    def test_exit_after_drifting_turn_brakes_before_one_checked_correction(self):
+        records=self.drift_inside()
+        checks=[d["exit_drift85"]["status"] for d,*_ in records if "exit_drift85" in d]
+        self.assertEqual(checks,["BRAKE","BACKUP","COMPLETE"])
+        self.assertTrue(all(not any(cmd) for d,_,_,cmd in records
+                            if d.get("exit_drift85",{}).get("status")=="BRAKE"))
+        moves=[(n,rear) for _,n,rear,cmd in records if cmd[0]<0]
+        self.assertTrue(moves)
+        self.assertTrue(all(rear["reason"]=="SUPPORTED" for _,rear in moves))
+        self.assertLessEqual(max(a["limit_m"] for _,a in moves),.15)
+        self.assertEqual(len({n["leg_seq"] for n,_ in moves}),1)
+        self.assertIsNone(self.m.point_visit.portal)
+        self.assertEqual(self.m.meeting.station,"EXIT_APPROACH")
+
+    def test_exit_drift_rechecks_offset_after_braking(self):
+        records=self.drift_inside(recoil=.025)
+        self.assertTrue(any("exit_drift85" in d for d,*_ in records))
+        self.assertFalse(any(cmd[0]<0 for *_,cmd in records))
+        self.assertEqual(records[-1][0]["exit_drift85"]["status"],"CANCELLED")
+
+    def test_exit_drift_rejects_shortened_retreat_without_enough_goal_progress(self):
+        # The 7 cm ground probe leaves only 5 cm to travel. At this
+        # oblique angle the distance to the staging point shrinks by less.
+        records=self.drift_inside(rear_from=-9)
+        self.assertFalse(any(cmd[0]<0 for *_,cmd in records))
+        self.assertEqual(records[-1][0]["exit_drift85"]["reason"],"INSUFFICIENT_PROGRESS")
+        self.assertAlmostEqual(records[-1][2]["limit_m"],.05)
+        self.assertIsNone(self.m.route80.local.back)
+
+    def test_exit_drift_shorter_verified_retreat_still_makes_progress(self):
+        from as2_agent.navigation.field56 import cue
+        records=self.drift_inside(rear_from=-10)
+        self.assertEqual(records[-1][0]["exit_drift85"]["status"],"COMPLETE")
+        approved=[(d,n) for d,n,_,_ in records if d.get("exit_drift85",{}).get("status")=="BACKUP"]
+        self.assertEqual(len(approved),1)
+        diag,nav=approved[0]
+        self.assertEqual(nav["attempt60"]["trigger"],"PIVOT_DRIFT")
+        self.assertAlmostEqual(diag["exit_drift85"]["planned_m"],.10)
+        self.assertGreaterEqual(nav["attempt60"]["gain_m"],.05)
+        row=dict(follow6=dict(why="BACKUP57"),seek57=diag,
+                 mission78=dict(kind="station",target="HOME"),nav50=nav)
+        message=cue(row,{})[1]
+        self.assertIn("转向",message)
+        self.assertIn("10",message)
+
+    def test_exit_drift_veto_does_not_restore_the_full_forward_step(self):
+        from as2_agent.navigation.grid50 import Scene,N
+        records=self.drift_inside(veto=True)
+        self.assertEqual(records[-1][0]["exit_drift85"]["status"],"VETO")
+        # After a long stop there is no fresh turn feedback or new displacement.
+        local=self.m.route80.local
+        local.cancel()
+        occ=np.zeros((N,N),bool)
+        check=local.check_advance(Scene(occ,~occ),self.m.point_visit.last_odom,-1.2)
+        self.assertLessEqual(check["probe_m"],.05)
+
+    def test_exit_drift_never_reverses_through_a_rear_veto(self):
+        records=self.drift_inside(veto=True)
+        self.assertTrue(any(d.get("exit_drift85",{}).get("status")=="VETO" for d,*_ in records))
+        self.assertFalse(any(cmd[0]<0 for *_,cmd in records))
+        self.assertIsNone(self.m.point_visit.portal)
+
+    def test_exit_drift_incomplete_live_grid_vetoes_even_with_ground(self):
+        records=self.drift_inside(missing=True)
+        veto=records[-1][0]["exit_drift85"]
+        self.assertEqual(veto["status"],"VETO")
+        self.assertEqual(veto["reason"],"SWEEP_VETO")
+        self.assertEqual(veto["rear"],"SUPPORTED")
+        self.assertFalse(any(cmd[0]<0 for *_,cmd in records))
+
+    def side_exit(self):
+        self.start_inside()
+        self.start_outside(1.60,.42,np.pi+.83)
+        self.lock_exit()
+
+    def test_exit_from_side_checks_arc_before_moving_and_resumes_home(self):
+        self.side_exit()
+        m,h=self.m,self.harness
+        self.run_until(lambda:m.point_visit.portal is not None or any(h.guard.last),35)
+        self.assertIsNotNone(m.point_visit.portal,h.row["seek57"])
+        self.assertEqual(len(m.meeting.scans),3)
+        self.assertGreater(h.xy[1],.40)
+        self.assertFalse(any(h.guard.last))
+        self.run_until(lambda:any(h.guard.last),8)
+        self.assertGreater(h.guard.last[0],0.)
+        self.assertLess(h.guard.last[2],0.)
+        self.run_until(lambda:m.meeting is None or m.outcome,180)
+        self.assertIsNone(m.outcome)
+        self.assertIsNone(m.meeting)
+        self.assertIsNone(m.point_visit.portal)
+        np.testing.assert_allclose(m.point_visit.goal_xy,[-.6,0.])
+
+    def test_off_axis_start_can_turn_into_a_checked_curve_without_chasing_a_stop(self):
+        self.start_inside()
+        self.start_outside(1.53,-.68,np.pi-.78)
+        # The wide side of the room, with both doorposts present.
+        polygon=[[.67,.525],[.67,-5.725],[6.72,-5.725],[6.72,.525]]
+        self.data["zones"]["MEETING"]["polygon"]=polygon
+        m,h=self.m,self.harness
+        m.point_visit.room=np.asarray(polygon)
+        self.lock_exit()
+        self.run_until(lambda:m.meeting.index or m.outcome,80)
+        self.assertTrue(m.meeting.index)
+        self.assertGreater(abs(h.xy[1]),.40)
+        self.run_until(lambda:m.meeting is None or m.outcome,200)
+        self.assertIsNone(m.outcome)
+        self.assertIsNone(m.meeting)
+        np.testing.assert_allclose(m.point_visit.goal_xy,[-.6,0.])
+
+    def test_grazing_approach_turns_further_when_no_outgoing_arc_fits(self):
+        self.start_inside()
+        self.start_outside(1.37,-.48,np.pi-np.deg2rad(69.))
+        polygon=[[.67,.525],[.67,-5.725],[6.72,-5.725],[6.72,.525]]
+        self.data["zones"]["MEETING"]["polygon"]=polygon
+        self.m.point_visit.room=np.asarray(polygon)
+        self.lock_exit()
+        # No curve fits with the nose nearly parallel to the wall.
+        with patch("as2_agent.inspection.door_arc85.exit_arc",return_value=None):
+            self.run_until(lambda:"exit_arc85" in self.harness.row["seek57"],8)
+        detail=self.harness.row["seek57"]["exit_arc85"]
+        self.assertEqual(detail["state"],"TURN_TO_ARC")
+        self.assertGreater(detail["turn_rad"],0.)
+        self.assertIsNone(self.m.point_visit.portal)
+        self.assertLess(self.m.point_visit.goal_xy[0],.67)
+
+    def test_new_obstacle_during_side_exit_revokes_clearance(self):
+        self.side_exit()
+        m=self.m
+        self.run_until(lambda:m.point_visit.portal is not None or any(self.harness.guard.last),35)
+        self.assertIsNotNone(m.point_visit.portal)
+        self.block=True
+        self.step(configure=self.configure)
+        self.assertIsNone(m.point_visit.portal)
+        self.assertEqual(m.outcome,"EXIT_BLOCKED")
+        self.assertFalse(any(self.harness.guard.last))
+
+    def test_exit_has_only_an_outdoor_goal_even_if_the_old_indoor_point_is_blocked(self):
+        from as2_agent.inspection.meeting85 import MeetingExit
+        from as2_agent.mapping.navigation99 import CELL
+        from as2_agent.mapping.passage99 import clear
+        room=self.m.meeting
+        cell=np.floor(np.array([1.27,.18])/CELL).astype(int)-room.lo
+        room.grid[tuple(cell)]=100
+        self.assertFalse(clear(room.grid,room.lo,[[1.27,0.,np.pi]],.42))
+        exit_visit=MeetingExit(room)
+        self.assertEqual(exit_visit.entry_plan.shape,(1,3))
+        self.assertLess(exit_visit.entry_plan[0,0],.67)
+        self.assertTrue(clear(room.grid,room.lo,exit_visit.entry_plan,.42))
+        np.testing.assert_allclose(exit_visit.door.target,exit_visit.entry_plan[0])
+        self.assertIsNone(exit_visit.door.lock)
+        self.assertEqual(exit_visit.index,0)
+
+    def test_side_preview_does_not_open_the_room_on_one_visible_jamb(self):
+        self.side_exit()
+        self.door_returns=lambda ends:np.asarray(ends[:1])
+        m=self.m
+        self.run_until(lambda:any(self.harness.guard.last),30)
+        self.assertEqual(self.harness.row["seek57"]["exit_arc85"]["state"],"SEALED_APPROACH")
+        self.assertGreater(self.harness.guard.last[0],0.)
+        self.assertIsNone(m.point_visit.portal)
+        self.assertEqual(m.meeting.index,0)
+        self.assertFalse(m.samples)
+
+    def test_live_obstacle_cannot_retarget_the_robot_to_an_indoor_pose(self):
+        self.start_inside()
+        self.start_outside(1.76,.03,np.pi)
+        self.lock_exit()
+        m=self.m
+        previous=m.point_visit.goal_xy.copy()
+        for _ in range(9):
+            self.step([1.27,.17],configure=self.configure)
+            self.assertLess(m.point_visit.goal_xy[0],.67)
+            np.testing.assert_allclose(m.point_visit.goal_xy,previous)
+        self.assertIsNone(m.point_visit.portal)
+
+    def test_exit_can_verify_a_clear_line_before_the_former_stop(self):
+        self.start_inside()
+        self.start_outside(1.76,.03,np.pi)
+        self.lock_exit()
+        m,h=self.m,self.harness
+        self.run_until(lambda:m.meeting.index or any(h.guard.last),35)
+        self.assertEqual(m.meeting.index,1)
+        self.assertAlmostEqual(h.xy[0],1.76)
+        self.assertEqual(len(m.meeting.scans),3)
+        self.assertLess(m.point_visit.goal_xy[0],.67)
+
+    def test_off_axis_exit_curves_to_outside_with_the_whole_door_still_sealed(self):
+        self.start_inside()
+        self.start_outside(1.53,.68,np.pi+.78)
+        self.lock_exit()
+        m=self.m
+        leg=m.meeting
+        route=leg.plan_approach(lambda *_:self.fail("coarse door disconnected"),m.last_pose,
+                                leg.entry_plan[0],m.turn_recovery.fixed)
+        self.assertLess(route[-1][0],.67)
+        self.assertGreater(len(route),3)
+        np.testing.assert_allclose(route[-1],m.point_visit.goal_xy)
+        self.assertIsNone(m.point_visit.portal)
+        self.assertEqual(leg.index,0)
+
+    def test_side_approach_never_authorizes_missing_jamb_or_floor(self):
+        self.side_exit()
+        m=self.m
+        def incomplete(r,g):
+            self.configure(r,g)
+            g.occupied[:]=False
+            g.floor[:]=False
+        for _ in range(16):
+            self.step(configure=incomplete)
+            self.assertIsNone(m.point_visit.portal)
+            self.assertFalse(m.meeting.index)
+
+    def test_side_exit_must_not_mix_clear_scans_across_a_blockage(self):
+        self.side_exit()
+        m=self.m
+        self.run_until(lambda:len(m.samples)==2,24)
+        self.block=True
+        self.step(configure=self.configure)
+        self.assertFalse(m.samples)
+        self.assertIsNone(m.point_visit.portal)
+        self.block=False
+        for _ in range(4):
+            self.step(configure=self.configure)
+            self.assertIsNone(m.point_visit.portal)
+
+    def test_closed_door_never_allows_side_exit(self):
+        self.side_exit()
+        self.closed=True
+        for _ in range(25):
+            self.step(configure=self.configure)
+            self.assertIsNone(self.m.point_visit.portal)
+            if self.m.outcome:break
+
+    def test_regular_entry_steers_to_camera_as_soon_as_tail_clears(self):
+        m,h=self.m,self.harness
+        self.leaf=False
+        self.data["stations"]["MEETING-L"]=[1.90,-.42,-.50]
+        self.data["stations"]["MEETING-R"]=[1.90,-.42,-.90]
+        m.meeting.path[-2:]=[self.data["stations"][key] for key in ("MEETING-L","MEETING-R")]
+        m.meeting.entry_plan[-1]=m.meeting.path[-2]
+        self.run_until(lambda:m.meeting.index==1,55)
+        self.assertFalse(m.meeting.rolling_entry)
+        turns=[]
+        for _ in range(150):
+            self.step(configure=self.configure)
+            # Ordinary steering corrections within the passage are allowed.
+            # The actual camera handoff requires both planes behind the tail.
+            if h.row["nav50"].get("result")=="INDOOR_ARC" and h.guard.last[0]>0:
+                self.assertLess(h.guard.last[2],-.015)
+                turns.append(m.last_pose[0]-.67)
+            if h.xy[0]>1.31 or m.outcome:break
+        self.assertTrue(turns,h.row["seek57"])
+        self.assertGreaterEqual(min(turns),.45)
+        self.assertLess(min(turns),.58)
+
     def test_indoor_home_waits_for_fresh_exit_then_resumes_home(self):
         self.start_inside()
         self.lock_exit()
@@ -752,7 +1247,150 @@ class Mission(_VisitFixture,unittest.TestCase):
         np.testing.assert_allclose(route[-1],goal[:2])
         self.run_until(lambda:leg.index or self.m.outcome,100)
         self.assertEqual(leg.index,1)
-        self.assertLess(self.harness.xy[0],1.55)
+        self.assertAlmostEqual(self.harness.xy[0],1.76)
+
+    def test_disconnected_outbound_goal_can_change_without_opening_the_door(self):
+        self.start_inside()
+        self.start_outside(2.06,.02,np.pi)
+        m=self.m
+        self.run_until(lambda:m.meeting is not None,20)
+        # The old target can become unreachable after a correction.
+        old=m.meeting.selected
+        with patch.object(m.meeting,"plan_approach",side_effect=ValueError("disconnected")):
+            self.run_until(lambda:m.outcome or m.meeting.selected!=old,16)
+        self.assertIsNone(m.outcome)
+        self.assertNotEqual(m.meeting.selected,old)
+        self.assertLess(m.point_visit.goal_xy[0],.67)
+        self.assertIsNone(m.point_visit.portal)
+        self.assertFalse(any(self.harness.guard.last))
+
+    def test_disconnected_indoor_return_replans_after_one_measured_step(self):
+        from as2_agent.inspection.semantic85 import NoRoute
+        from unittest.mock import Mock
+        self.start_inside()
+        self.start_outside(2.08,.12,.25)
+        m,h=self.m,self.harness
+        self.run_until(lambda:m.meeting is not None,20)
+        m.wall_map=Mock(reconcile=lambda scene,*args:scene)
+        def configure(row,world):
+            self.configure(row,world)
+            row["map17"].update(occ=(np.argwhere(world.occupied)-MID).tolist(),weak=[],drops=[])
+        # Simulate no connected exit at the present pose. Leave the synthetic
+        # LiDAR, controller, odometry, completion and replanning gates intact.
+        forecast={"BACKUP":dict(leg_m=.05,opened=["EXIT_LEFT"])}
+        moves=[]
+        with patch.object(m.meeting,"plan_approach",side_effect=NoRoute("disconnected")), \
+             patch("as2_agent.inspection.route_recovery85.forecast",return_value=forecast):
+            for _ in range(40):
+                self.step(configure=configure)
+                self.assertIsNone(m.point_visit.portal)
+                if h.guard.last[0]<0:
+                    moves.append(h.row["nav50"]["leg_seq"])
+                    self.assertEqual(h.row["rear58"]["reason"],"SUPPORTED")
+                status=h.row["seek57"].get("route_recovery85",{}).get("status")
+                if status=="REPLAN_FROM_MEASUREMENT":
+                    break
+        self.assertEqual(status,"REPLAN_FROM_MEASUREMENT")
+        self.assertFalse(any(h.guard.last))
+        self.assertEqual(len(set(moves)),1)
+        self.assertIsNone(m.outcome)
+        self.assertFalse(m.exit_unroutable)
+        self.assertIsNone(m.route_retry)
+        self.assertEqual(m.phase,"STATION_REPLAN")
+
+    def test_initial_exit_choice_is_bound_once_and_never_unlocks_the_portal(self):
+        import json,tempfile
+        from pathlib import Path
+        from as2_agent.agent.task_loop import TaskLoop
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,answer_stall
+        from test_task_loop import Replies
+        self.start_inside()
+        self.start_outside(2.06,.02,np.pi)
+        m,h=self.m,self.harness
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            (folder/"stall.enabled").write_text("fixed")
+            m.advice=RecoveryAdvice(folder,"HOME",None)
+            loop=TaskLoop(Replies('{"choice":"EXIT_LEFT"}'),"检查会议室并返回",["MEETING"],True)
+            self.run_until(lambda:(folder/"stall_request.json").exists() or any(h.guard.last),25)
+            self.assertFalse(any(h.guard.last))
+            answer_stall(folder,loop)
+            request=json.loads(loop.model.inputs[0])
+            self.assertEqual(request["goal"],"检查会议室并返回")
+            self.assertEqual(request["event"],"EXIT_GOAL")
+            self.assertEqual(set(request["options"]),{"EXIT_LEFT","EXIT_CENTER","EXIT_RIGHT"})
+            self.assertNotIn("REPLAN",request["options"])
+            self.step(configure=self.configure)
+            self.assertEqual(m.meeting.selected,"EXIT_LEFT")
+            self.assertLess(m.point_visit.goal_xy[1],0)
+            np.testing.assert_allclose(m.point_visit.goal_xy,m.meeting.entry_plan[-1,:2])
+            self.assertIsNone(m.point_visit.portal)
+            self.assertFalse(any(h.guard.last))
+            self.run_until(lambda:m.route is not None,10)
+            np.testing.assert_allclose(m.route[-1],m.point_visit.goal_xy)
+            self.assertFalse((folder/"stall_request.json").exists())
+
+    def test_stalled_indoor_return_can_replan_and_relocate_before_door(self):
+        from as2_agent.inspection.recovery_advice85 import StallReview
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        self.start_inside()
+        self.start_outside(2.06,.02,np.pi)
+        m=self.m
+        self.run_until(lambda:m.point_visit.origin is not None,20)
+        self.assertTrue(m.point_visit.inside)
+        self.assertFalse(m.meeting.index)
+        with tempfile.TemporaryDirectory() as tmp:
+            stall=StallReview(Path(tmp),"HOME",can_defer=True)
+            m.advice=SimpleNamespace(stall=stall,pending=None,active=None,reset=lambda:None)
+            def tick(t):
+                m.review_stall(dict(t_s=t,seek57=dict(exit85="EXIT_APPROACH",advice_gate85="RETRY_PAUSE"),
+                                    path=dict(twist=[0.,0.,0.])),dict(valid=False),"ROUTE_NO_ROUTE")
+            tick(1)
+            tick(8)
+            choices=set(stall.events[-1]["options"])
+            self.assertTrue({"WAIT","REPLAN","RELOCALIZE","EXIT_RIGHT"}<=choices)
+            from as2_agent.inspection.recovery_advice85 import answer_stall
+            from as2_agent.agent.task_loop import TaskLoop
+            from test_task_loop import Replies
+            loop=TaskLoop(Replies('{"choice":"EXIT_RIGHT"}'),"离开会议室并返回",[],True)
+            answer_stall(Path(tmp),loop)
+            previous=m.point_visit.goal_xy.copy()
+            tick(8.1)
+            self.assertFalse(np.allclose(previous,m.point_visit.goal_xy))
+            self.assertLess(m.point_visit.goal_xy[0],.67)
+            self.assertGreater(m.point_visit.goal_xy[1],0)
+            self.assertIsNone(m.point_visit.portal)
+            np.testing.assert_allclose(m.point_visit.goal_xy,m.meeting.entry_plan[0,:2])
+            m.reset_door_view()
+            np.testing.assert_allclose(m.point_visit.goal_xy,m.meeting.entry_plan[0,:2])
+            m.meeting.index=1
+            tick(9)
+            self.assertIsNone(stall.pending)
+            tick(16)
+            self.assertEqual(stall.events[-1]["options"],["WAIT","STOP"])
+            m.advice=None
+
+    def test_indoor_relocalization_cannot_jump_across_the_closed_boundary(self):
+        self.start_inside()
+        self.start_outside(2.06,.02,np.pi)
+        m=self.m
+        self.run_until(lambda:m.point_visit.origin is not None,20)
+        m.request_fix=True
+        self.step(configure=self.configure)
+        self.assertTrue(m.recovery["must_be_inside"])
+        self.run_until(lambda:m.point_visit.origin is not None,25)
+        self.assertTrue(m.meeting.exiting)
+        self.assertIsNone(m.point_visit.portal)
+        self.assertFalse(m.meeting.index)
+        self.assertIsNone(m.meeting.anchor)
+        m.request_fix=True
+        self.step(configure=self.configure)
+        self.start_outside(-.6)
+        self.run_until(lambda:m.outcome,25)
+        self.assertEqual(m.outcome,"EXIT_UNVERIFIED")
+        self.assertFalse(any(self.harness.guard.last))
 
     def test_exit_requires_new_anchor_after_alignment_and_aborts_on_reset(self):
         self.start_inside()
@@ -762,7 +1400,7 @@ class Mission(_VisitFixture,unittest.TestCase):
         self.assertIs(m.door_view,m.meeting.door)
         self.assertIsNone(m.meeting.anchor)
         self.assertIsNone(m.door_view.lock)
-        self.assertAlmostEqual(m.door_view.goal[0],1.27)
+        np.testing.assert_allclose(m.door_view.goal[:2],m.point_visit.goal_xy)
         self.lock_exit()
         self.run_until(lambda:m.point_visit.portal is not None,40)
         def restart(r,g):
@@ -1026,6 +1664,266 @@ class Mission(_VisitFixture,unittest.TestCase):
         self.assertAlmostEqual(point.target[1],0.)
         self.assertLessEqual(point.target[0],path[-1][0])
 
+    def free_indoor_scan(self,row,world):
+        self.harness.recovery_scan(row,world)
+        row["map17"].update(occ=[],weak=[],drops=[])
+
+    def indoor_pose(self,local,angle=0.,*,entered=None):
+        """Use a verified visit but inject an indoor camera-to-goal offset in body axes."""
+        from as2_agent.navigation.grid50 import rot
+        m,h=self.m,self.harness
+        self.leaf=False
+        self.run_until(lambda:m.meeting.index==1,55)
+        goal=np.array(self.data["stations"]["MEETING-L"])
+        yaw=goal[2]-angle
+        pose=np.r_[goal[:2]-rot(yaw)@local,yaw]
+        point=m.point_visit
+        point.bind(pose,np.r_[h.xy,h.yaw],point.epoch,point.stamp,goal,state_t=point.state_t)
+        point.set_portal(self.ends)
+        m.last_pose=pose.tolist()
+        m.meeting.forward=dict(end=[1.17,0.,0.],envelope_m=.42)
+        m.entry_m=entered
+        return m,h
+
+    def test_after_sill_passage_arcs_must_pick_up_the_indoor_bearing(self):
+        from as2_agent.navigation.grid50 import Scene,N
+        from as2_agent.navigation.nav50 import passage_curves
+        # Frame 1213. A flank can make a straight probe look best even though
+        # it would leave the camera goal almost abeam after 56 cm.
+        occ=np.zeros((N,N),bool)
+        occ[M-6,M+6]=True
+        scene=Scene(occ,~occ)
+        goal=np.array([.71,-.42])
+        def curves():
+            return passage_curves(scene,goal,[.12,0.],station=True)
+        self.assertEqual(curves()[0][0],0.)
+        scene.indoor_goal85=goal
+        self.assertTrue(curves())
+        self.assertTrue(all(k<0. for k,_ in curves()))
+        # Changing the target side changes the desired bend.
+        scene.indoor_goal85=goal*np.array([1.,-1.])
+        mirrored=passage_curves(scene,scene.indoor_goal85,[.12,0.],station=True)
+        self.assertTrue(mirrored)
+        self.assertTrue(all(k>0. for k,_ in mirrored))
+
+    def test_indoor_bend_can_begin_before_the_entire_pivot_fits(self):
+        # Tail clear. A left rear corner permits the first turning interval
+        # but not a continuous pivot all the way to the right-hand camera.
+        m,h=self.indoor_pose([.46,-.32],.22)
+        for _ in range(6):
+            self.step(h.xy+[-.30,.30],configure=self.free_indoor_scan)
+            if any(h.guard.last):
+                break
+        self.assertLess(h.guard.last[2],0.)
+        self.assertEqual(list(h.guard.last[:2]),[0.,0.])
+        diag=h.row["seek57"]
+        self.assertEqual(diag["indoor_bend85"]["full"],"COLLISION")
+        self.assertEqual(diag["indoor_bend85"]["step"],"CLEAR")
+        self.assertLess(abs(diag["exit_turn85"]),.12)
+        self.assertFalse(m.meeting.exit_aligned)
+        self.assertIsNotNone(m.point_visit.portal)
+
+    def test_indoor_no_route_replans_before_stopping_and_keeps_door_evidence(self):
+        import json
+        import tempfile
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,StallReview
+        m,h=self.indoor_pose([.46,-.32],.22)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            m.advice=RecoveryAdvice(folder,m.label,None)
+            stall=m.advice.stall=StallReview(folder,m.label,can_defer=True)
+            def tick(t):
+                m.review_stall(dict(t_s=t,seek57=dict(room85="MEETING-L",advice_gate85="RETRY_PAUSE"),
+                    path=dict(twist=[0.,0.,0.])),dict(valid=False),"ROUTE_NO_ROUTE")
+            saved=len(m.meeting.saved)
+            tick(0)
+            tick(7)
+            request=json.loads((folder/"stall_request.json").read_text())
+            self.assertEqual(set(request["options"]),{"WAIT","REPLAN"})
+            self.assertEqual(request["indoor_view"],"MEETING-L")
+            (folder/"stall_reply.json").write_text(json.dumps(dict(id=request["id"],choice="REPLAN")))
+            tick(8)
+            self.assertEqual(stall.events[-1]["choice"],"REPLAN")
+            self.assertIsNone(m.route)
+            self.assertIsNotNone(m.point_visit.portal)
+            self.assertEqual(len(m.meeting.saved),saved)
+            self.assertEqual(m.meeting.station,"MEETING-L")
+            self.assertFalse(m.outcome)
+            tick(9)
+            tick(16)
+            self.assertEqual(stall.events[-1]["options"],["WAIT","STOP"])
+            m.advice=None
+
+    def test_indoor_bend_blocked_first_step_keeps_live_collision_veto(self):
+        m,h=self.indoor_pose([.46,-.32],.22)
+        # The left rear would hit this cell even on the short pivot.
+        for _ in range(8):
+            self.step(h.xy+[-.35,.25],configure=self.free_indoor_scan)
+            diag=h.row["seek57"]
+            if "indoor_bend85" in diag:
+                break
+        self.assertEqual(diag["indoor_bend85"]["step"],"COLLISION")
+        self.assertNotIn("exit_turn85",diag)
+        self.assertNotIn(h.row["nav50"].get("result"),("NARROW_STRAIGHT","NARROW_ARC"))
+        np.testing.assert_allclose(m.motion_scene.indoor_goal85,[.46,-.32],atol=.01)
+
+    def test_indoor_review_loses_replan_if_tail_is_back_in_door(self):
+        import json
+        import tempfile
+        from as2_agent.inspection.recovery_advice85 import StallReview
+        m,_=self.indoor_pose([.46,-.32],.22)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            stall=StallReview(folder,m.label,can_defer=True)
+            m.advice=SimpleNamespace(stall=stall,pending=None,active=None)
+            def tick(t):
+                m.review_stall(dict(t_s=t,seek57=dict(room85="MEETING-L",advice_gate85="RETRY_PAUSE"),
+                    path=dict(twist=[0.,0.,0.])),dict(valid=False),"ROUTE_NO_ROUTE")
+            tick(0)
+            tick(7)
+            uid=stall.pending[0]
+            self.assertIn("REPLAN",stall.pending[-1])
+            (folder/"stall_reply.json").write_text(json.dumps(dict(id=uid,choice="REPLAN")))
+            m.last_pose[0]-=.10
+            tick(8)
+            self.assertFalse(stall.used)
+            tick(15)
+            self.assertEqual(stall.pending[-1],["WAIT","STOP"])
+            m.advice=None
+
+    def finish_indoor_bend(self,offset):
+        # Replay the relative camera goal from frame 1213 with a fixed rear
+        # corner. Its cell changes as the body rotates. Keep both photo poses.
+        for view in ("MEETING-L","MEETING-R"):
+            self.data["stations"][view][0]=1.94
+        self.m.meeting.entry_plan[-1,0]=1.94
+        self.m.meeting.path[-2:,0]=1.94
+        m,h=self.indoor_pose([.71,-.42],.22)
+        obstacle=h.xy+[-.30,offset]
+        for _ in range(360):
+            self.step(obstacle,configure=h.recovery_scan)
+            if m.outcome:
+                break
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",9),h.row["seek57"]["phase"])
+
+    def test_short_pivot_does_not_renew_itself_until_start_overlap(self):
+        self.finish_indoor_bend(.30)
+
+    def test_rejected_indoor_pivot_yields_to_local_recovery(self):
+        self.finish_indoor_bend(.25)
+
+    def test_indoor_side_of_photo_point_does_not_chase_bearing(self):
+        # Frame 1418. The camera is facing the seats, the goal is to the right.
+        m,h=self.indoor_pose([-.057,-.341],np.deg2rad(2.1))
+        shifted=False
+        for _ in range(135):
+            self.step(configure=self.free_indoor_scan)
+            self.assertNotIn("exit_turn85",h.row["seek57"])
+            if m.meeting.index==1:
+                self.assertAlmostEqual(h.guard.last[2],0.)
+            if h.guard.last[1]<0:
+                shifted=True
+            if m.outcome:break
+        self.assertTrue(shifted)
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",9))
+        self.assertLessEqual(m.meeting.entries[1],.30)
+
+    def test_indoor_turn_drift_uses_rear_before_bearing(self):
+        # Frame 1803. Re-enter the area rather than turning 156 degrees to face its centre.
+        m,h=self.indoor_pose([-.378,-.171],np.deg2rad(84.3),entered=.2999)
+        for _ in range(30):
+            plan=self.step(configure=self.free_indoor_scan)
+            self.assertNotIn("exit_turn85",h.row["seek57"])
+            if h.guard.last[0]<0:
+                self.assertTrue(plan["proof57"]["trail58"])
+                break
+        self.assertLess(h.guard.last[0],0.,h.row["seek57"])
+        self.assertIsNotNone(m.point_visit.portal)
+        self.assertAlmostEqual(m.entry_m,.2999)
+
+    def test_indoor_same_position_second_view_keeps_first_entry(self):
+        m,h=self.indoor_pose([-.05,-.34],entered=.298)
+        for _ in range(95):
+            self.step(configure=self.free_indoor_scan)
+            self.assertEqual(tuple(h.guard.last[:2]),(0.,0.))
+            if m.meeting.index==2:
+                self.assertEqual(m.entry_m,.298)
+            if m.outcome:break
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",9))
+        from as2_agent.inspection.meeting85 import ROOM,arrival
+        batch=[dict(jpeg=b,station=ROOM[i//3],pose=q,captured_at=a,sensor_time=stamp)
+               for i,(_,q,b,_,a,stamp) in enumerate(m.samples)]
+        self.assertIsNotNone(arrival(batch,m.result(),self.data))
+        batch[-1]["pose"]=self.data["stations"]["MEETING-L"]
+        self.assertIsNone(arrival(batch,m.result(),self.data))
+
+    def test_indoor_forward_drift_rechecks_before_pictures(self):
+        m,h=self.indoor_pose([.42,0.],entered=.29)
+        advanced=False
+        for _ in range(110):
+            self.step(configure=self.free_indoor_scan)
+            if h.guard.last[0]>0:
+                advanced=True
+                self.assertEqual(h.row["nav50"]["result"],"TURN_ADVANCE")
+            if m.outcome:break
+        self.assertTrue(advanced)
+        self.assertEqual((m.outcome,len(m.samples)),("OBSERVED",9))
+
+    def test_indoor_forward_adjustment_brakes_for_new_obstacle(self):
+        from as2_agent.navigation.grid50 import rot
+        m,h=self.indoor_pose([.42,0.],entered=.29)
+        for _ in range(15):
+            self.step(configure=self.free_indoor_scan)
+            if h.guard.last[0]>0:break
+        self.assertGreater(h.guard.last[0],0.)
+        self.step(h.xy+rot(h.yaw)[:,0]*.43)
+        self.assertFalse(any(h.guard.last))
+        self.assertIsNone(m.turn_recovery.active)
+        self.assertFalse(m.samples)
+
+    def test_indoor_different_camera_position_needs_new_entry(self):
+        m,h=self.indoor_pose([0.,0.],entered=.29)
+        self.data["stations"]["MEETING-R"]=[1.95,0.,-.24]
+        for _ in range(30):
+            self.step(configure=self.free_indoor_scan)
+            if m.meeting.index==2:break
+        self.assertEqual(m.meeting.index,2)
+        self.assertIsNone(m.entry_m)
+        np.testing.assert_allclose(m.point_visit.goal_xy,[1.95,0.])
+        self.assertFalse(m.samples)
+
+    def missing_right_strip(self,row,world):
+        self.free_indoor_scan(row,world)
+        row["strips57"]["right"]["raw_ok58"]=False
+
+    def test_indoor_unavailable_strip_does_not_retry_forever(self):
+        m,h=self.indoor_pose([-.057,-.341],np.deg2rad(2.1))
+        checks=[]
+        for _ in range(30):
+            self.step(configure=self.missing_right_strip)
+            self.assertFalse(any(h.guard.last))
+            detail=h.row["seek57"].get("turn_recovery85",{})
+            if "failed_scans" in detail:
+                checks.append(detail["failed_scans"])
+            if m.outcome:break
+        self.assertEqual(checks,[1,2,3])
+        self.assertEqual(m.outcome,"BLOCKED")
+        self.assertFalse(m.samples)
+
+    def test_indoor_side_waits_for_fresh_strip_without_turning_away(self):
+        m,h=self.indoor_pose([-.057,-.341],np.deg2rad(2.1))
+        for _ in range(15):
+            self.step(configure=self.missing_right_strip)
+            if "turn_recovery85" in h.row["seek57"]:break
+        self.assertEqual(h.row["seek57"]["turn_recovery85"]["checks"]["RIGHT"],"SIDE_SCAN")
+        self.assertFalse(m.outcome)
+        self.assertFalse(any(h.guard.last))
+        for _ in range(20):
+            self.step(configure=self.free_indoor_scan)
+            self.assertAlmostEqual(h.guard.last[2],0.)
+            if h.guard.last[1]<0:break
+        self.assertLess(h.guard.last[1],0.)
+
     def test_sideways_indoor_goal_turns_once_tail_is_clear(self):
         from as2_agent.inspection.meeting85 import MeetingVisit
         m=self.m
@@ -1040,6 +1938,9 @@ class Mission(_VisitFixture,unittest.TestCase):
         for _ in range(350):
             self.step(configure=self.configure)
             if "exit_turn85" in self.harness.row["seek57"]:
+                diag=self.harness.row["seek57"]
+                if not turning and diag.get("indoor_bend85",{}).get("step")=="ARC":
+                    self.assertGreater(self.harness.guard.last[0],0.,diag["phase"])
                 turning.append(self.harness.xy[0]-.67)
             if m.outcome:break
         self.assertTrue(turning)
@@ -1104,7 +2005,7 @@ class Mission(_VisitFixture,unittest.TestCase):
         m.meeting.reset()
         m.wall_map=Mock()
         m.wall_map.reconcile.side_effect=lambda live,*args:live
-        m.advice=Mock(active=None,pending=None)
+        m.advice=Mock(active=None,pending=None,directions={},feedback=[])
         start=np.array([-2.9,1.47,.95])
         m.cart_fix.register.return_value=(start,"VERIFIED",dict(status="SUPPORT",votes=[0,1,2]))
         m.cart_fix.correct.return_value=start
@@ -1236,6 +2137,175 @@ class Mission(_VisitFixture,unittest.TestCase):
             room.sample(self.m.door_view,s,np.zeros(3),stamp,
                         evidence=dict(registered=True,scan_ns=stamp),project=lambda:s)
         return room.advance([(1,),(2,),(3,)],1.)
+
+    def test_bottleneck_controls_all_three_frames_and_narrow_proof(self):
+        from as2_agent.navigation.nav50 import Local
+        from as2_agent.navigation.tune63 import narrow_proof
+        room=self.m.meeting
+        live=self.aperture(.35)
+        pose=np.zeros(3)
+        for stamp in (1,2,3):
+            scene=self.aperture(.35)
+            if stamp<3:
+                # A rolling square centred 22.2 cm to the right leaves
+                # 39.4 cm centred width, despite a 65 cm measured throat.
+                scene.hits=np.vstack((scene.hits,[.47,-.222]))
+            room.sample(self.m.door_view,live,pose,stamp,project=lambda:scene,
+                        evidence=dict(registered=True,scan_ns=stamp))
+        goal=room.advance([(1,),(2,),(3,)],1.)
+        self.assertIsNotNone(goal)
+        self.assertAlmostEqual(room.scans[1]["entry85"]["opening_m"],.65)
+        self.assertAlmostEqual(room.scans[1]["path_width_m"],.394,places=3)
+        self.assertEqual(room.scans[3]["forward85"]["envelope_m"],.42)
+        self.assertEqual(room.forward["envelope_m"],.38)
+        self.assertEqual(room.forward["opening_m"],room.scans[1]["path_width_m"])
+        scene=room.route(pose,goal,None).local_scene(live,pose)
+        nav=Local(front=-.36,point_goal=True).decide(scene,pose,1.,goal[:2],
+                                     np.zeros(2),np.empty((0,2)),np.zeros(3))
+        self.assertTrue(narrow_proof(nav,nav["cmd"],tracking=True),nav.get("mode"))
+
+    def test_bottleneck_requires_ground_and_clear_body(self):
+        room=self.m.meeting
+        for stamp,kind in enumerate(("occupied","warning","floor","unassociated"),1):
+            live=self.aperture(.35)
+            scene=self.aperture(.35)
+            scene.hits=np.vstack((scene.hits,[.47,-(.21 if kind=="occupied" else .222)]))
+            if kind=="warning":
+                live.warning63[MID+11,MID]=True
+            if kind=="floor":
+                scene.known[:]=False
+                scene.refresh70()
+                scene.hits=np.vstack((scene.hits,[.47,-.222]))
+            measurement=(dict(status="NO_OPENING",opening_m=None,envelope_m=.42)
+                         if kind=="unassociated" else None)
+            scan=room.sample(self.m.door_view,live,np.zeros(3),stamp,project=lambda:scene,
+                             measurement=measurement,evidence=dict(registered=True,scan_ns=stamp))
+            self.assertNotIn("forward85",scan,kind)
+
+    def test_recent_clear_gets_one_new_burst_after_two_adjustments(self):
+        room=self.m.meeting
+        live=self.aperture(.35)
+        pose=np.zeros(3)
+        room.realign=True
+        room.retries=[dict(stamp_ns=i,choices={"TURN":.05}) for i in (1,2)]
+        def burst(start):
+            for stamp in range(start,start+3):
+                scene=self.aperture(.35)
+                if stamp!=start+2:
+                    scene.hits=np.vstack((scene.hits,[.47,-.16]))
+                room.sample(self.m.door_view,live,pose,stamp,project=lambda:scene,
+                            evidence=dict(registered=True,scan_ns=stamp))
+            self.assertIsNone(room.advance([(start,),(start+1,),(start+2,)],1.))
+            self.assertEqual(room.state,"BLOCKED")
+            return room.retry_entry(self.m.door_view,live,pose,lambda:live)
+        self.assertTrue(burst(3))
+        self.assertFalse(room.scans or room.adjustments or room.saved)
+        self.assertIsNone(room.aim_yaw)
+        self.assertEqual(room.retries[-1]["reason"],"RECHECK_CLEAR")
+        self.assertFalse(burst(6))
+
+    def test_recheck_stays_stopped_until_three_new_clear_scans(self):
+        room=self.m.meeting
+        room.realign=True
+        room.retries=[dict(stamp_ns=i,choices={"TURN":.05}) for i in (1,2)]
+        original=self.m.door_projector
+        def project(*args):
+            make=original(*args)
+            def with_history():
+                s=make()
+                if not room.rechecking and len(room.scans)<2:
+                    rolling,fixed,angle=s.atlas85
+                    s.atlas85=(np.vstack((rolling,[.46,0.])),fixed,angle)
+                return s
+            return with_history
+        with patch.object(self.m,"door_projector",side_effect=project):
+            self.run_until(lambda:room.rechecking or self.m.outcome,35)
+            self.assertTrue(room.rechecking)
+            last=room.retries[-1]["stamp_ns"]
+            self.assertEqual(room.retries[-1]["checks"],["COLLISION","COLLISION","CLEAR"])
+            for _ in range(25):
+                self.assertIsNone(self.m.point_visit.portal)
+                self.step(configure=self.configure)
+                self.assertFalse(any(self.harness.guard.last))
+                if room.index:
+                    break
+        self.assertEqual(room.index,1)
+        self.assertEqual(len(room.saved),3)
+        self.assertTrue(all(stamp>last for stamp in room.scans))
+        self.assertIsNotNone(self.m.point_visit.portal)
+
+    def test_door_overlap_recheck_reaches_motion_proof_and_expires(self):
+        from as2_agent.inspection.meeting85 import DoorRoute
+        from unittest.mock import Mock
+        m=self.m
+        m.wall_map=Mock()
+        m.wall_map.reconcile.side_effect=lambda live,*args:live
+        m.route80.local.vmax=.12
+        project=DoorRoute.local_scene
+        def projected(route,scene,pose):
+            s=project(route,scene,pose)
+            if .80<pose[0]<.92:
+                # Rounded cell in the lattice mask. The native 2 cm wall
+                # and rolling returns are clear at the actual body pose.
+                s.occ[M-6,M+4]=True
+                s.refresh70()
+                s.atlas85=(scene.hits,np.array([[-.30,.20]]),0.)
+                s.native85=(np.empty((0,2)),np.array([[-.30,.24]]),.02)
+            return s
+        self.run_until(lambda:self.harness.xy[0]>.80,140)
+        m.route80.local.cancel()
+        with patch.object(DoorRoute,"local_scene",projected), \
+                patch("as2_agent.navigation.nav50.passage_curves",return_value=[]), \
+                patch("as2_agent.navigation.nav50.direct_clear",return_value=False):
+            packet=self.step(configure=self.configure)
+        self.assertEqual(self.harness.row["nav50"].get("result"),"DOOR_FORWARD")
+        self.assertTrue(packet["valid"],packet.get("why"))
+        self.assertEqual(packet["action57"],"APPROACH")
+        self.assertLessEqual(packet["cmd"][0],.12)
+        self.run_until(lambda:self.harness.xy[0]>1.14,70)
+        self.assertFalse(getattr(m.motion_scene,"door_probe85",False))
+
+    def test_real_pose_probe_only_in_verified_crossing(self):
+        from as2_agent.navigation.nav50 import Local
+        from tests65 import scene
+        room=self.m.meeting
+        live=self.aperture(.35)
+        self.assertIsNotNone(self.confirm_aperture(live))
+        pose=np.array([.86,0.,0.])
+        check=dict(state="PARTIAL_FRAME",through_cells=30,through_span_m=.40,panel=False)
+        self.assertTrue(room.can_probe(self.m.door_view,pose,check))
+        self.assertFalse(room.can_probe(self.m.door_view,pose,dict(check,panel=True)))
+        self.assertFalse(room.can_probe(self.m.door_view,pose+[.4,0.,0.],check))
+        def trial(kind):
+            # A coarse start hit at the rear corner. Query the original
+            # 2 cm atlas squares and the rolling/live layers independently.
+            s=scene([])
+            s.occ[M-6,M+4]=True
+            s.refresh70()
+            empty=np.empty((0,2))
+            s.atlas85=(empty,np.array([[-.30,.20]]),0.)
+            s.native85=(empty,np.array([[-.30,.24]]),.02)
+            s.door_probe85=kind!="ordinary"
+            s.live60=True
+            s.live_grid62=dict(occ=[],weak=[],drops=[])
+            s.occupied63=np.zeros_like(live.occupied63)
+            s.warning63=np.zeros_like(s.occupied63)
+            if kind=="unverified":s.native85=None
+            if kind=="wall":s.native85=(empty,np.array([[.52,0.]]),.02)
+            if kind=="live":s.occupied63[MID+12,MID]=True
+            if kind=="warning":s.warning63[MID+12,MID]=True
+            if kind=="floor":s.unknown=np.array([[.50,0.]])
+            if kind=="rolling":s.atlas85=(np.array([[.54,0.]]),s.atlas85[1],0.)
+            return Local(front=-.36,point_goal=True).decide(s,pose,1.,np.array([1.08,-.34]),
+                                            np.zeros(2),np.empty((0,2)),np.zeros(3))
+        nav=trial("clear")
+        self.assertEqual(nav["mode"],"DRIVE",nav.get("result"))
+        self.assertEqual(nav.get("result"),"DOOR_FORWARD")
+        self.assertGreater(nav["cmd"][0],0.)
+        self.assertLessEqual(nav["cmd"][0],.12)
+        self.assertEqual(nav["cmd"][1:],[0.,0.])
+        for kind in ("ordinary","unverified","wall","live","warning","floor","rolling"):
+            self.assertNotEqual(trial(kind).get("result"),"DOOR_FORWARD",kind)
 
     def test_registered_jamb_reuses_anchor_but_still_checks_current_trajectory(self):
         # Three distinct returns at the right lip, only one within 6.5 cm
@@ -1389,6 +2459,34 @@ class Mission(_VisitFixture,unittest.TestCase):
         self.assertAlmostEqual(room.retries[-1]["side_distances_m"]["RIGHT"],.05)
         self.assertIsNone(self.m.point_visit.portal)
 
+    def test_door_remainder_never_rounds_up_or_changes_sides(self):
+        from tests65 import scene
+        live=self.aperture(.40)
+        live.occ=scene([(.60,.20,1.,1.),(.60,-1.,1.,-.30)]).occ
+        live.refresh70()
+        room=self.m.meeting
+        for mode,length in (("RIGHT",.039),("LEFT",.055),("RIGHT",.055)):
+            rest=dict(mode=mode,remaining_m=length)
+            _,distances=room._alternatives(self.m.door_view,np.zeros(3),live,np.array([.7,-.05]),
+                                            .42,live,resume=rest)
+            self.assertTrue(set(distances)<={mode})
+            self.assertTrue(all(d<=length for d in distances.values()))
+        self.assertEqual(distances,{"RIGHT":.05})
+
+    def test_interrupted_entry_cannot_reuse_a_binding_or_replenish_distance(self):
+        self.start_door_side(.07)
+        m,h=self.m,self.harness
+        side=m.route80.side
+        binding,origin,sign,_,_=side.anchor
+        h.xy[:]=[.036,-.015]
+        self.step([.40,.30],configure=self.configure)
+        self.assertLess(sign,0)
+        pose=origin+np.array([.053,-.023,0.])
+        self.assertAlmostEqual(side.entry_remainder(binding,pose)["remaining_m"],.047)
+        self.assertIsNone(side.entry_remainder((binding[0],None,binding[2]+1),pose))
+        for delta in ([.04,0.,0.],[.04,.02,0.],[.04,-.05,0.],[.04,-.02,.12]):
+            self.assertIsNone(side.entry_remainder(binding,origin+delta))
+
     def test_offset_prefers_room_for_stopping_error_over_exact_gap_centre(self):
         live=self.aperture(.40)
         # The measured centre suggests 4 cm. Another 5 mm of travel would
@@ -1483,6 +2581,45 @@ class Mission(_VisitFixture,unittest.TestCase):
         self.assertFalse(self.m.meeting.adjustments)
         detail=self.m.meeting.retries[0]["adjustment"]
         self.assertEqual(detail["checks"]["RIGHT"],"ALREADY_TRIED")
+
+    def test_deviation_replans_only_the_measured_remainder_after_three_new_scans(self):
+        leg=self.start_door_side(.07)
+        m,h=self.m,self.harness
+        room=m.meeting
+        room.retries.insert(0,dict(state="BLOCKED"))
+        h.xy[:]=[.036,-.015]
+        self.step([.40,.30],configure=self.configure)
+        self.assertEqual(room.retries[-1]["adjustment"]["side63"]["result"],"DEVIATION")
+        self.assertFalse(any(h.guard.last))
+        # Coast while braking. The new preview must account for this too.
+        h.xy[:]=[.053,-.023]
+        with patch.object(room,"sample",side_effect=self.blocked_burst), \
+                patch.object(room,"_alternatives",return_value=({"RIGHT":0.},{"RIGHT":.04})):
+            for _ in range(35):
+                self.step([.40,.30],configure=self.configure)
+                if room.adjustments or m.outcome:break
+                self.assertFalse(any(h.guard.last[:2]))
+        self.assertEqual(len(room.retries),3,room.retries)
+        self.assertEqual(room.retries[-1]["resume_seq"],leg)
+        self.assertAlmostEqual(room.retries[-1]["remaining_m"],.047,delta=.001)
+        self.assertEqual(room.side_distances,{"RIGHT":.04})
+        for _ in range(30):
+            p=self.step([.40,.30],configure=self.configure)
+            if h.guard.last[1]:
+                self.assertNotEqual(leg,p["proof57"]["leg_seq"])
+                self.assertIsNone(m.point_visit.portal)
+                self.assertEqual(p["reach"],.12)
+            if m.meeting.index or m.outcome:break
+        self.assertEqual(room.index,1,room.retries)
+        self.assertAlmostEqual(-h.xy[1],.063,delta=.007)
+
+    def blocked_burst(self,door,live,pose,stamp,**kw):
+        room=self.m.meeting
+        scan=dict(state="BLOCKED",frame_source="LIVE",through_cells=20,through_span_m=.45,
+                  forward_check="COLLISION",stamp_ns=stamp,strip_hits=0,panel=False,
+                  entry85=dict(center_xy_m=[.67,0.],envelope_m=.42))
+        room.scans[stamp]=scan
+        return scan
 
     def test_interrupted_door_step_brakes_resumes_original_leg_and_reobserves(self):
         leg=self.start_door_side(.05)
@@ -1651,15 +2788,16 @@ class Mission(_VisitFixture,unittest.TestCase):
 
     def test_offline_plan_connects_at_staging_and_keeps_entry_conditional(self):
         from as2_agent.inspection import patrol99
-        room=self.m.meeting
+        original=self.m.meeting
         self.data["stations"]["MEETING-C"]=[-.28,.05,0.]
+        room=type(original)(self.data,original.grid,original.lo,original.path,patrol=True)
         snap=SimpleNamespace(data=self.data,revision="test")
         with patch.object(patrol99.sem,"plan",side_effect=lambda root,p,q,**kw:[p[:2],q[:2]]):
             plan=patrol99.plan(None,snap,["MEETING"],[-1.,0.,0.],entry_plan=room.entry_plan)
         pending=plan["pending_entry85"]
         self.assertEqual(plan["paths"][-1]["xy"][-1],pending[0])
-        self.assertEqual(pending[-1],self.data["stations"]["MEETING-L"][:2])
-        self.assertEqual(plan["conditional"],["MEETING-L","MEETING-R"])
+        np.testing.assert_allclose(pending[-1],[1.64,-.20])
+        self.assertEqual(plan["conditional"],["MEETING-R"])
 
     def test_regular_door_and_unrelated_opening_keep_ordinary_envelope(self):
         room=self.m.meeting

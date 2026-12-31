@@ -10,6 +10,19 @@ FIELDS = {"observe": (), "find": ("target",), "patrol": ("target",), "maps": (),
           "simulate": (), "follow_preview": ("target",), "done": ("answer",)}
 
 
+def claims_station_execution(answer, *, no_tools):
+    """Check a model reply for unsupported action claims, never infer a user request."""
+    text = "".join(answer.split())
+    # A real read-only result can justify "已完成地图查询" or "已检查画面".
+    if not no_tools and not re.search(
+            r"返程|回到|返回(?:区|点|固定|返回|基地)|归位|到站|到达|抵达|巡检|机器人区|小车区|灭火器[ABC]|会议室", text):
+        return False
+    return bool(re.search(
+        r"(?:已(?:经)?|刚刚?|成功)(?:执行|完成|检查|巡检|巡查|核查|到达|抵达|返回|回到|返程|归位|进入返回区)"
+        r"|(?:巡检|检查|巡查|返程|任务|返回固定点|返回返回点)(?:已|已经)?(?:完成|完毕|结束|成功|好了)"
+        r"|(?:检查|巡检|返回|回到|抵达|到达)(?:了|完了|到位)", text))
+
+
 def requested_tools(command):
     """Check explicit requests only. Never dispatch an action from text matching."""
     if re.search(r"刚才|上次|之前|如果|假如|除非|若|否则|不|别|怎么|如何|能否|什么是", command):

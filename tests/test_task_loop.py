@@ -165,6 +165,22 @@ class Stall(unittest.TestCase):
         answer_stall(self.folder,loop)
         return json.loads(m.inputs[0])
 
+    def test_exit_goal_no_invented_targets_or_late_decisions(self):
+        def offer(now):
+            return self.reviewer.update(now,"EXIT_GOAL",[0,0,0],1,[0,0,0],{},outside=False,
+                exit_plan=lambda:dict(current="EXIT_CENTER",candidates={"EXIT_CENTER":{},"EXIT_LEFT":{}}))
+        self.assertIsNone(offer(0))
+        request=self.reply("EXIT_RIGHT")
+        self.assertEqual(request["options"],["EXIT_CENTER","EXIT_LEFT"])
+        self.assertIsNone(offer(.25))
+        self.assertEqual(self.reviewer.events[-1]["state"],"INVALID")
+        self.assertIsNone(offer(1))
+        self.reply("EXIT_LEFT")
+        self.assertIsNone(offer(12))
+        self.assertEqual(self.reviewer.events[-1]["state"],"EXPIRED")
+        self.assertFalse(self.reviewer.used)
+        self.assertEqual(self.reviewer.attempts,0)
+
     def test_turn_block_even_without_safe_moves_gets_task_level_choice(self):
         self.tick(0)
         self.assertIsNone(self.tick(7))
@@ -180,6 +196,38 @@ class Stall(unittest.TestCase):
         ctx=self.reply("DEFER")
         self.assertFalse({"DEFER","RELOCALIZE","REPLAN"} & set(ctx["options"]))
         self.assertIsNone(self.tick(8,safe=False))
+
+    def test_protected_prompt_lists_only_offered_actions_and_keeps_invalid_reply(self):
+        from as2_agent.inspection.recovery_advice85 import answer_stall
+        from as2_agent.agent.task_loop import TaskLoop
+        from unittest.mock import Mock
+        self.tick(0,safe=False)
+        self.tick(7,safe=False)
+        raw='{"choice":"REPLAN"}'
+        model=Mock()
+        model.reply.return_value=raw
+        loop=TaskLoop(model,"返回固定点",[],True)
+        loop.path=self.folder/"decisions.jsonl"
+        answer_stall(self.folder,loop)
+        prompt=model.reply.call_args.args[0][0]["content"]
+        self.assertNotIn("REPLAN",prompt)
+        self.assertNotIn("RELOCALIZE",prompt)
+        self.assertNotIn("优先重新规划",prompt)
+        self.assertIn('{"choice":"WAIT"}',prompt)
+        self.assertIn('{"choice":"STOP"}',prompt)
+        self.assertIsNone(self.tick(8,safe=False))
+        self.assertEqual(self.reviewer.events[-1]["state"],"INVALID")
+        self.assertEqual(json.loads(loop.path.read_text())["raw_reply"],raw)
+        self.assertNotIn("raw_reply",loop.events[-1])
+        self.assertEqual(loop.events[-1]["error"],"NOT_OFFERED")
+        self.assertNotIn("raw_reply",str(loop.context("HOME")))
+
+    def test_repeated_stall_replies_cannot_mix_with_earlier_options(self):
+        self.tick(0)
+        self.tick(7)
+        self.reply("REPLAN")
+        self.assertIsNone(self.tick(8,safe=False))
+        self.assertNotIn("ACCEPTED",[r["state"] for r in self.reviewer.events])
 
     def test_obsolete_answer_cannot_change_new_leg(self):
         self.tick(0)
@@ -200,6 +248,20 @@ class Stall(unittest.TestCase):
         self.tick(7,'ROUTE_NO_ROUTE')
         self.reply("RELOCALIZE")
         self.assertEqual(self.tick(8,'ROUTE_NO_ROUTE'),"RELOCALIZE")
+
+    def test_no_progress_replan_is_not_offered_twice_and_progress_renews_budget(self):
+        self.tick(0)
+        self.tick(7)
+        self.reply("REPLAN")
+        self.assertEqual(self.tick(8),"REPLAN")
+        self.tick(9)
+        self.tick(16)
+        second=self.reply("RELOCALIZE")
+        self.assertNotIn("REPLAN",second["options"])
+        self.assertEqual(self.tick(17),"RELOCALIZE")
+        for now in (19,26):
+            self.reviewer.update(now,"TURN_BLOCKED",[0,0,0],1,[.6,0,0],{},outside=True)
+        self.assertIn("REPLAN",self.reply("REPLAN")["options"])
 
     def test_silent_worker_has_bounded_retries(self):
         for i in range(300):
@@ -317,7 +379,7 @@ class Integrated(unittest.TestCase):
     def test_real_blocked_controller_delivers_replan_without_issuing_motion(self):
         from tests_lab85 import Visit, recovery_inputs
         from as2_agent.agent.task_loop import TaskLoop
-        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,answer_stall
+        from as2_agent.inspection.recovery_advice85 import RecoveryAdvice,answer,answer_stall
         v=Visit()
         v.setUp()
         self.addCleanup(v.doCleanups)
@@ -325,13 +387,22 @@ class Integrated(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
             (folder/"stall.enabled").write_text("fixed")
-            v.m.advice=RecoveryAdvice(folder,"CART-C",recovery_inputs()[0])
-            for _ in range(95):
+            atlas,jpeg=recovery_inputs()
+            v.m.advice=RecoveryAdvice(folder,"CART-C",atlas)
+            observe=v.m.observe
+            v.m.observe=lambda r,b,j,**kw:observe(r,b,jpeg,**kw)
+            loop=TaskLoop(Replies('{"choice":"SHIFT_RIGHT"}','{"choice":"HOLD"}','{"choice":"REPLAN"}'),
+                          "检查小车",['CART'],False)
+            for _ in range(130):
                 step([.32,0])
                 self.assertFalse(any(h.guard.last))
+                if (folder/"recovery_request.json").is_file():
+                    answer(folder,loop.model,loop=loop)
                 if (folder/"stall_request.json").is_file():
                     break
-            loop=TaskLoop(Replies('{"choice":"REPLAN"}'),"检查小车",['CART'],False)
+            self.assertEqual(set(loop.events[0]["directions"]),{"SHIFT_LEFT","SHIFT_RIGHT","FORWARD","BACKUP"})
+            self.assertEqual(loop.events[0]["choice"],"SHIFT_RIGHT")
+            self.assertEqual(loop.events[1]["feedback"][-1]["result"],"NOT_EXECUTED")
             answer_stall(folder,loop)
             self.assertIsNotNone(v.m.route)
             step([.32,0])

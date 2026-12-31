@@ -117,6 +117,32 @@ class Geometry(unittest.TestCase):
         old["pose"]=[0.,.50,0.]
         self.assertFalse(check()["supported"])
 
+    def test_short_rear_uses_its_own_complete_measured_strip(self):
+        from as2_agent.following.trail58 import Trail,atlas_rear
+        from functools import partial
+        from path6 import MID
+        live=Scene(np.zeros((N,N),bool),np.ones((N,N),bool))
+        live.history63=np.zeros((2*MID+1,2*MID+1),bool)
+        live.revoked70=np.zeros_like(live.occ)
+        live.live_grid62=dict(weak=[],occ=[],drops=[])
+        old=dict(revision="lab",host=time.monotonic(),stamp=1,pose=[0.,0.,0.],odom=[0.,0.,0.],
+                 samples=[[x*.05,y*.05,1.] for x in range(-10,-7) for y in range(-5,6)])
+        route=SimpleNamespace(distance=np.ones((160,160)),lo=np.array([-80,-80]),
+                              fine_grid=(np.zeros((400,400),np.int8),np.array([-200,-200])))
+        live.rear_floor85=partial(atlas_rear,live,route,np.zeros(3),np.zeros(3),10,"lab",old,epoch=1,adaptive=True)
+        row=dict(task=1,seq=5,back57=True,trail58=True,gap_ms=21,stamp_ns=10,
+                 mission78=dict(kind="station"),strips57=dict(rear=dict(clear=False,raw_ok58=True,stamp58=10,points=0)),
+                 path=dict(map47=dict(epoch=1),registered=True,scan_ns=10,
+                           odom30=[0.,0.,0.],evidence19=dict(clusters=[])))
+        self.assertTrue(Trail().check(row,live,None),row["rear58"])
+        self.assertEqual(row["rear58"]["required_m"],.12)
+        self.assertEqual(row["rear58"]["floor_source85"],"ATLAS_RECENT")
+        live.live_grid62["drops"]=[[-9,0]]
+        self.assertFalse(Trail().check(row,live,None))
+        live.live_grid62["drops"]=[]
+        old["revision"]="other"
+        self.assertFalse(Trail().check(row,live,None))
+
     def test_atlas_support_cannot_override_a_current_return(self):
         from as2_agent.following.trail58 import Trail
         from path6 import MID

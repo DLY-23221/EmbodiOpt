@@ -8,9 +8,13 @@ from as2_agent.navigation.tune63 import BYPASS_LIMIT, BYPASS_PROBE, BYPASS_SPEED
 from as2_agent.navigation.tune63 import REVERSE_DISTANCE, REVERSE_PROBE, reverse_vx, reverse_reach
 
 
+def tail_span58(need):
+    """Body half-length plus requested sweep and interpolation allowance, in metres."""
+    return 0.40 + need + 0.009
+
+
 def tail_extent58(need):
-    """Body half-length plus requested sweep and interpolation allowance, in cells."""
-    return math.ceil((0.40 + need + 0.009) / 0.05)
+    return math.ceil(tail_span58(need) / 0.05)
 
 
 def tail_coverage58(trail):

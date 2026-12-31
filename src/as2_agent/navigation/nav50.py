@@ -11,6 +11,7 @@ from as2_agent.navigation.grid50 import (
     Target,
     wrap,
     rot,
+    A,
     D,
     M,
     distances,
@@ -33,7 +34,7 @@ from sweep16 import trajectory
 from as2_agent.navigation.grid50 import PASSAGE, L, B
 from as2_agent.navigation.lattice50 import corridor56, early56
 from as2_agent.navigation.passage_control65 import PassageController, steering
-from as2_agent.navigation.passage_plan65 import live_free
+from as2_agent.navigation.passage_plan65 import live_cells, live_free
 from as2_agent.navigation.pivot61 import free
 from as2_agent.navigation.footprint50 import separation
 from as2_agent.navigation.tune63 import NEAR_V_MPS, HEAD_CUT_RAD, DRIVE_W_RAD_S, PIVOT_W_RAD_S
@@ -138,6 +139,17 @@ def tail_blocks_turn(scene, head):
     return not free(tail, pivot)
 
 
+def advance_exit(scene, head, distance):
+    """Probe a straight approach, one steering increment and the next two cells."""
+    from as2_agent.navigation.recovery57 import assess
+    end = rot(scene.yaw)[:, 0] * distance
+    yaw = scene.yaw + math.copysign(min(abs(head), A), head)
+    onward = end + rot(yaw)[:, 0] * (2 * D)
+    path = dense(np.array([[0., 0., scene.yaw], [*end, scene.yaw],
+                           [*end, yaw], [*onward, yaw]]))
+    return assess(scene, path)
+
+
 def station_turn_entry(scene, goal, head, speed):
     """Try a short forward arc only if a trailing corner blocks the full turn."""
     bearing = wrap(math.atan2(goal[1], goal[0]) - scene.yaw)
@@ -233,6 +245,14 @@ def passage_curves(s, person, previous, *, station=False):
     valid = (worst >= 0.) & (deviation <= .85)
     if station:
         valid &= abs(CURVES64) <= APPROACH_CURVATURE
+        camera = getattr(s, "indoor_goal85", None)
+        if camera is not None:
+            # After the tail clears, a tangent with more clearance can carry
+            # the camera goal out to the side. Require the bearing to improve
+            # halfway through the probe, before taking the best four curves.
+            u, v = camera
+            residual = np.arctan2(v-y[:,8],u-x[:,8])-yaw[:,8]
+            valid &= np.cos(residual) > math.cos(math.atan2(v,u))
     if preview:
         # Score the complete swept body past the immediate probe. Keep the
         # last part a preference, since a new tangent can be chosen en route.
@@ -369,6 +389,8 @@ class Local:
         self.door_turn = None
         self.door_entry = False
         self.turn_start = None
+        self.reset_advance()
+        self.turn_credit = 0.
         self.passage = PassageController()
         self.rejections = RejectedEdges()
 
@@ -378,6 +400,7 @@ class Local:
         self.door_turn = None
         self.door_entry = False
         self.turn_start = None
+        self.turn_credit = 0.
         self.prev[:] = 0
         self.route = None
         self.progress.clear()
@@ -389,12 +412,58 @@ class Local:
         self.close = False
         self.bearing62 = None
 
-    def advance_for_turn(self, s, p, gap, twist, dt, risk, o):
+    def reset_advance(self):
+        self.advance_origin = None
+        self.advance_credit = 0.
+
+    def remember_pivot(self, p, pivot):
+        # Retain measured progress over cancel()/replanning. Never count a
+        # refused command as a completed leg or chain an unlimited straight.
+        progress = 0.
+        start = self.advance_origin
+        if start is not None:
+            along, across = (p[:2] - start[:2]) @ rot(start[2])
+            if (abs(wrap(p[2]-start[2])) > .30 or abs(across) > 2*D
+                    or along < -D or along > 2*STATION_ADVANCE_M + 2*D):
+                self.reset_advance()
+            else:
+                progress = max(0., float(along)) + self.advance_credit
+        # The pivot and stored progress may describe the same displacement.
+        # Latch the larger observation across a brake or replan at this pose.
+        if pivot > .005 and pivot > progress:
+            self.advance_origin = p.copy()
+            self.advance_credit = progress = pivot
+        return progress
+
+    def check_advance(self, s, p, head):
+        pivot = getattr(s, "pivot_forward85", 0.)
+        progress = self.remember_pivot(p, pivot)
+        repeat = progress >= STATION_ADVANCE_M - .005
+        note = dict(progress_m=round(progress, 4), pivot_m=round(pivot, 4))
+        if self.advance_credit and repeat:
+            return dict(note, status="PIVOT_TRAVEL")
+        if repeat and advance_exit(s, head, 0.) == "CLEAR":
+            return dict(note, status="TURN_AVAILABLE")
+        if progress > STATION_ADVANCE_M + D:
+            return dict(note, status="ADVANCE_LIMIT")
+        # Without pivot motion keep the existing separately checked second leg.
+        credit = progress if self.advance_credit else 0.
+        distance = STATION_ADVANCE_M - credit
+        status = advance_exit(s, head, distance)
+        # A post may clear the rear corner just beyond the first endpoint.
+        # Prove that extra cell too. This never extends the commanded leg.
+        if status != "CLEAR" and not repeat:
+            distance += D
+            status = advance_exit(s, head, distance)
+        return dict(note, status=status, probe_m=distance, prior_m=round(credit, 4))
+
+    def advance_for_turn(self, s, p, gap, twist, dt, risk, o, *, credit=0.):
         """Straight, measured station recovery. Never extend the endpoint on a new scan."""
         origin = self.turn_start if self.turn_start is not None else p
         moved = float((p[:2] - origin[:2]) @ rot(origin[2])[:, 0])
-        remaining = max(0., STATION_ADVANCE_M - moved)
-        note = dict(moved_m=round(moved, 4), remaining_m=round(remaining, 4))
+        prior = self.turn_credit if self.turn_start is not None else credit
+        remaining = max(0., STATION_ADVANCE_M - prior - moved)
+        note = dict(moved_m=round(moved, 4), prior_m=round(prior, 4), remaining_m=round(remaining, 4))
         status = risk
         if remaining <= .005:
             status = "COMPLETE"
@@ -423,6 +492,7 @@ class Local:
             return o
         if self.turn_start is None:
             self.turn_start = p.copy()
+            self.turn_credit = prior
             self.route = None
         self.prev[:] = [speed, 0.]
         o.update(mode="DRIVE", result="TURN_ADVANCE", advance85=note,
@@ -456,6 +526,34 @@ class Local:
             if x > .035 or abs(y) > .05:
                 return None
         return dict(odom_mps=observed.tolist(), median_mps=typical.tolist())
+
+    def door_forward(self,s,person,twist,dt,o):
+        """Recheck a quantized start overlap on the native grid at the measured heading."""
+        from as2_agent.navigation.recovery57 import assess, straight
+        if (not getattr(s,"door_probe85",False) or not getattr(s,"live60",False)
+                or getattr(s,"native85",None) is None or getattr(s,"atlas85",None) is None
+                or not hasattr(s,"occupied63") or not hasattr(s,"warning63")
+                or self.turn_start is not None or self.back is not None
+                or not -.03<=twist[0]<=BYPASS_SPEED+.04 or abs(twist[1])>=.03
+                or abs(twist[2])>=.35 or abs(self.prev[1])>.9*dt):
+            return False
+        x,y=s.relative(person)
+        if x<.60 or abs(y)>x*.5:
+            return False
+        speed=round(min(BYPASS_SPEED,self.vmax,max(0.,float(self.prev[0]))+.32*dt),5)
+        reach=max(.56,horizon46(speed,0.,math.hypot(x,y)))
+        path=straight(s,reach)
+        status=assess(s,path,PASSAGE)
+        if status=="CLEAR" and not live_free(s,live_cells(s),path):
+            status="LIVE_OCCUPANCY"
+        o["overlap85"]=dict(reason="COARSE_START",forward=status,probe_m=reach)
+        if status!="CLEAR" or speed<=0.:
+            return False
+        self.prev[:]=[speed,0.]
+        o.update(mode="DRIVE",aim62="PASSAGE",result="DOOR_FORWARD",
+                 cmd=[speed,0.,0.],width56_m=corridor56(s,path),heading_error=0.,
+                 route=ring(s,path[:,:2]))
+        return True
 
     def decide(
         self, s, p, t, person, v, history, twist, *,
@@ -521,7 +619,8 @@ class Local:
             elif self.spent60 is None and t - started > 5.5:
                 return wait("REPLAN_AFTER_BACKUP", True)
         if self.back is not None and self.spent60 is not None:
-            base = trajectory(twist, DRIVE_LIMIT)[0]
+            base, _, stop = trajectory(twist, DRIVE_LIMIT)
+            s.reverse_stop85 = stop
             relative = wrap(p[2] - math.atan2(-axis[1], -axis[0]))
             if abs(relative) > .10:
                 return wait("BACKUP_DEVIATION", True)
@@ -618,6 +717,17 @@ class Local:
             if length < 0.05 or (not lost and gap <= self.gap + 0.10):
                 note["phase"] = "SHORT_OR_CLOSE"
                 return wait(trigger, True)
+            # Rear coverage can shorten a pivot correction. Test the final
+            # approved length against the staging goal in odometry coordinates.
+            target = getattr(s, "reverse_goal85", None)
+            if target is not None:
+                offset = p[:2] - target
+                gain = np.linalg.norm(offset) - np.linalg.norm(offset - length * rot(p[2])[:, 0])
+                note["gain_m"] = round(float(gain), 4)
+                if not math.isfinite(gain) or gain + 1e-9 < D:
+                    s.exit57 = False
+                    note["phase"] = "INSUFFICIENT_PROGRESS"
+                    return wait(trigger, True)
             note["distance"] = length
             o["alternative"] = [[0.0, 0.0], [-length, 0.0]]
             self.cancel()
@@ -653,7 +763,8 @@ class Local:
             if departure == "BACKUP":
                 if not getattr(s, "live60", False):
                     return wait("START_BLOCKED", True)
-                return retreat60("START_OVERLAP")
+                return retreat60("PIVOT_DRIFT" if getattr(s, "reverse_goal85", None) is not None
+                                 else "START_OVERLAP")
             if departure in ("LEFT", "RIGHT"):
                 o["mode"] = "START_OVERLAP"
                 if try_pivot is not None:
@@ -666,9 +777,62 @@ class Local:
                 return wait("START_BLOCKED", True)
             if self.turn_start is None:
                 self.turn_start = p.copy()
+        hint=getattr(s,"door_curve85",None) if self.point_goal else None
+        if hint is not None:
+            curvature,depth=hint
+            # Do not let the passage planner override the selected curve.
+            self.passage.reset()
+            if (self.back is not None or self.turn_start is not None or self.door_turn is not None
+                    or not range_agrees or risk!="CLEAR" or start!="CLEAR" or self.stuck
+                    or not math.isfinite(curvature) or abs(curvature)>APPROACH_CURVATURE):
+                return wait("BLOCKED_ENTRY")
+            vel=min(NEAR_V_MPS,station_speed(gap,PASSAGE,self.vmax),max(0.,self.prev[0])+.32*dt)
+            # Preserve the checked radius while either end is in the doorway.
+            # Reduce forward speed rather than clipping yaw independently.
+            posts=getattr(s,"entry_posts85",None)
+            entering=posts is not None
+            if (entering or depth is not None) and curvature:
+                vel=min(vel,max(0.,.9*dt+math.copysign(1.,curvature)*self.prev[1])/abs(curvature))
+                if depth is not None and 0.<depth<.10:
+                    vel=min(vel,.9*dt/abs(curvature))
+            w=vel*curvature
+            probe=horizon46(vel,0.,gap)
+            if entering:
+                probe=max(probe,.56)
+            elif depth is None and vel>.001:
+                # Past the jambs, ramp steering and recheck the actual bend.
+                w=float(np.clip(w,self.prev[1]-.9*dt,self.prev[1]+.9*dt))
+                curvature=w/vel
+                if gap>.56:
+                    probe=max(probe,.56)
+            if (vel<=.001 or abs(w)>STATION_DRIVE_W_RAD_S or abs(curvature)>APPROACH_CURVATURE+1e-8
+                    or abs(w-self.prev[1])>.9*dt+1e-5):
+                return wait("WAIT_COLLISION")
+            cmd=[vel,0.,w]
+            poses=rollout(s,vel,w,probe)
+            mid=trajectory((np.asarray(twist)+cmd)*.5,DRIVE_LIMIT)[0]
+            mid[:,:2]=mid[:,:2]@rot(s.yaw).T
+            mid[:,2]+=s.yaw
+            width=corridor56(s,poses)
+            if (width<PASSAGE or sweep(s,poses,True)!="CLEAR"
+                    or (entering and (not free(posts,poses) or not free(posts,mid)))
+                    or not live_free(s,live_cells(s),poses)
+                    or sweep(s,mid,True,rear_ground=False)!="CLEAR"):
+                return wait("WAIT_COLLISION")
+            self.prev[:]=[vel,w]
+            self.route=self.alt=None
+            result="ENTRY_ARC" if entering else "EXIT_ARC" if depth is not None else "INDOOR_ARC"
+            o.update(mode="DRIVE",aim62="PASSAGE",result=result,cmd=cmd,
+                     width56_m=width,curvature85=curvature,route=ring(s,poses[:,:2]),
+                     yaw_path=np.round(poses[:,2]-s.yaw,4).tolist())
+            return o
         gaps = None
         marked = getattr(s,"marked_entry85",None) if self.point_goal else None
-        if (range_agrees and self.back is None and self.turn_start is None
+        indoor_bend = self.point_goal and (getattr(s,"past_sill85",False)
+                                          or getattr(s,"indoor_goal85",None) is not None)
+        if indoor_bend:
+            self.passage.reset()
+        if (not indoor_bend and range_agrees and self.back is None and self.turn_start is None
                 and self.door_turn is None and not self.stuck
                 and gap > self.gap+.10 and abs(twist[2]) < .35 and abs(twist[1]) < .03
                 and -.03 <= twist[0] <= BYPASS_SPEED+.04
@@ -795,7 +959,7 @@ class Local:
         active = self.passage.world is not None
         if (range_agrees and not self.stuck and risk == "CLEAR"
                 and (active or (gap >= self.gap + .60 and abs(bearing) < .85))):
-            guide = self.passage.guide(s,p,person,o,gaps)
+            guide = None if indoor_bend else self.passage.guide(s,p,person,o,gaps)
             if guide is not None:
                 error, live = guide
                 curves = [(k,None) for k in steering(error,self.prev)] if abs(error) <= .55 else []
@@ -969,6 +1133,10 @@ class Local:
             if not len(path):
                 from as2_agent.navigation.recovery57 import escape
 
+                if (reason=="OVERLAP" and self.point_goal and not indoor_bend and not departure
+                        and marked is None and range_agrees and start==risk=="CLEAR"
+                        and self.door_forward(s,person,twist,dt,o)):
+                    return o
                 if (reason in ("OVERLAP","NO_ROUTE") and risk == "CLEAR" and range_agrees
                         and getattr(s,"live60",False) and hasattr(s,"occupied63")
                         and gap >= self.gap+.60):
@@ -1263,10 +1431,17 @@ class Local:
         if self.point_goal and abs(head) > .30 and gap > .60 and risk == "CLEAR":
             creep = min(BYPASS_SPEED, max(0., self.prev[0]) + .32 * dt)
             if tail_blocks_turn(s, head):
-                forward = self.advance_for_turn(s, p, gap, twist, dt, risk, o)
-                if forward is not None:
-                    return forward
-            entry = station_turn_entry(s, goal, head, creep)
+                check = o["advance_check85"] = self.check_advance(s, p, head)
+                if check["status"] == "CLEAR":
+                    forward = self.advance_for_turn(s, p, gap, twist, dt, risk, o,
+                                                    credit=check["prior_m"])
+                    if forward is not None:
+                        if self.advance_origin is None:
+                            self.advance_origin = p.copy()
+                        return forward
+            if (getattr(s, "pivot_forward85", 0.) < STATION_ADVANCE_M - .005
+                    and o.get("advance_check85", {}).get("status") != "PIVOT_TRAVEL"):
+                entry = station_turn_entry(s, goal, head, creep)
         candidates = dict.fromkeys(
             [
                 *([entry[0]] if entry else []),

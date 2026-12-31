@@ -1599,7 +1599,7 @@ class PatrolTest(unittest.TestCase):
             np.testing.assert_allclose(preview.entry_plan,visit.entry_plan)
             self.assertEqual(visit.path[-2:,:2].tolist(),[centre,centre])
             self.assertEqual(visit.path[-2:,2].tolist(),[.45,-.45])
-            self.assertEqual(visit.entry_plan[-1].tolist(),[*centre,.45])
+            np.testing.assert_allclose(visit.entry_plan[-1],[1.,-.35,-.45])
             self.assertEqual(audit["field"][left]["pose"],[1,0,.45])
             for i in (1,2):
                 gate["poses"][-1][i]+=.03
@@ -1740,7 +1740,7 @@ class PatrolTest(unittest.TestCase):
         data=room()
         preview=p.stops(data,['MEETING'],'UNKNOWN')
         self.assertEqual(preview,['MEETING-C'])
-        self.assertEqual(p.stops(data,['MEETING'],'OPEN'),['MEETING-C','MEETING-L','MEETING-R'])
+        self.assertEqual(p.stops(data,['MEETING'],'OPEN'),['MEETING-C','MEETING-R'])
         self.assertNotIn('visited',data)
         with self.assertRaises(ValueError):
             p.stops(data,['EXT-A'],'UNKNOWN')

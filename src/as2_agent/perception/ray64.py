@@ -91,6 +91,7 @@ class RayMemory:
             return
         R = rot(pose[2])
         current = {}
+        mapped_cells = set()
         if tip:
             measured = {tuple(p["cell"]) for p in audit.get("wall70", {}).get("patches", ())
                         if p["review"]}
@@ -105,7 +106,14 @@ class RayMemory:
                 if not new[key_map]:
                     continue
                 rows = np.flatnonzero(codes==key[0]*1000+key[1])
-                if (not 1<=len(rows)<=(64 if key in measured else 20) or np.any(points[rows,4]<0)
+                # A surveyed wall extension may contain many closely spaced
+                # returns. Keep every sample, with the wall patch budget. The
+                # atlas only nominates cells, never votes for free space.
+                mapped_tip = atlas_edges and key in atlas_edges
+                if mapped_tip:
+                    mapped_cells.add(key_map)
+                limit = 64 if key in measured or mapped_tip else 20
+                if (not 1<=len(rows)<=limit or np.any(points[rows,4]<0)
                         or np.ptp(points[rows,3])>=120 or
                         ("protected" in scan and scan["protected"][rows].any())):
                     continue
@@ -166,12 +174,16 @@ class RayMemory:
                 stats["ray_free64"].append((cell-M).tolist())
             else:
                 retained[key] = samples,confidence,stamp
+        tracked = 0
         for k,pts in current.items():
             key = tuple(np.array(k)+grid.corner)
             if not old[k] or key in self.entries:
                 # Track actual measured support instead of the entire raster
                 # column. The newest confirmed hit resets all free votes.
                 retained[key] = pts,3,t
+                tracked += k in mapped_cells
+        if atlas_edges:
+            stats["atlas_tracked85"] = tracked
         self.entries = dict(sorted(retained.items())) if len(retained)>12 else retained
         stats["ray_checks"] = checked
         stats["ray_tracked70"] = len(retained)

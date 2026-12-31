@@ -37,7 +37,7 @@
 | 阶段 | 输入与输出 | 实现 |
 | --- | --- | --- |
 | 位置复核 | 配对图像、点云和里程计产生候选校正，交给站点执行器复核 | [定位证据](../src/as2_agent/inspection/route_evidence85.py) · [站点执行器](../src/as2_agent/inspection/station85.py) |
-| 普通路段绕行 | 本地规划持续受阻时，Qwen 可以结合全局图、局部图、第一视角和近期尝试记录，在已检查的候选中选路 | [绕行建议](../src/as2_agent/inspection/recovery_advice85.py) |
+| 普通路段绕行 | 本地规划持续受阻时，Qwen 可以结合全局图、局部图、第一视角和近期尝试记录，选择已通过预检的绕行、短步，或指定方向请求新一帧复核 | [绕行建议](../src/as2_agent/inspection/recovery_advice85.py) |
 | 到站转向 | 根据扫掠结果选择侧移或后退。返程还要保持在返回区内 | [转向恢复](../src/as2_agent/inspection/turn_recovery85.py) · [后方地面](../src/as2_agent/following/trail58.py) |
 
 模型建议仍需通过当前帧运动复核。返回区内的转身和短退由本地控制器处理。详见[返程排查与离线复现](recovery.md)。

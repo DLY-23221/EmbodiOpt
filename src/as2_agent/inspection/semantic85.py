@@ -647,7 +647,7 @@ class StationRoute(list):
         overlay.cost[distance==0]+=2.2
         return overlay
 
-    def clear_chord(self,start,end,minimum=CLEARANCE,*,preferred=False):
+    def clear_chord(self,start,end,minimum=CLEARANCE,*,preferred=False,live_room=None):
         """Visit every crossed cell, including both neighbours of a diagonal."""
         a,b=np.asarray([start,end])/CELL-self.lo
         n=max(1,math.ceil(2*max(abs(b-a))))
@@ -656,9 +656,16 @@ class StationRoute(list):
             return False
         x,y=ij.T
         grid=self.preference if preferred else self.distance
-        room=grid[x,y]
-        diagonal=np.minimum(grid[x[1:],y[:-1]],grid[x[:-1],y[1:]])
-        if not preferred:
+        def crossed(field):
+            return field[x,y],np.minimum(field[x[1:],y[:-1]],field[x[:-1],y[1:]])
+        room,diagonal=crossed(grid)
+        if live_room is not None:
+            live,corners=crossed(live_room)
+            room=np.minimum(room,live)
+            diagonal=np.minimum(diagonal,corners)
+        if not preferred or live_room is not None:
+            # An optional arrival bend has no fixed endpoint that would
+            # justify relaxing clearance near either end of a chord.
             return room.min()>=minimum and diagonal.min()>=minimum
         # Recover clearance gradually from a tight start (or dock). A tight
         # endpoint must not lower the standard across the entire shortcut.
@@ -732,7 +739,11 @@ class StationRoute(list):
         return self.aligned_end(index,stop,pose,fallback=best)
 
 
-class StartBlocked(ValueError):
+class NoRoute(ValueError):
+    """Valid endpoints but no connected path; data/permission errors stay distinct."""
+
+
+class StartBlocked(NoRoute):
     """Located, but no verified connection to the ordinary planning grid."""
 
 
@@ -846,7 +857,7 @@ def plan(folder, start_pose, goal_pose, *, expected_revision=None, rolling=False
                 cost[node] = candidate
                 parent[node] = point
                 heapq.heappush(queue, (candidate + math.dist(node, target), candidate, node))
-    raise ValueError("已知地面上没有足够净空的路线")
+    raise NoRoute("已知地面上没有足够净空的路线")
 
 
 def render(folder, out: Path, *, draft=None):

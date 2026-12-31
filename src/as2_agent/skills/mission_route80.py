@@ -15,6 +15,9 @@ from as2_agent.navigation.tune63 import SIDE_PROBE, follow_speed, station_speed,
 
 
 class TargetRoute:
+    PIVOT_RAD_S = .18
+    PIVOT_PROBE_S = .55
+
     def __init__(self,standoff=STANDOFF,person=False,*,point_goal=False,max_forward=MAX_V):
         # Keep the person target offset used by the approach controller. Shift
         # the planning gap by the same amount so the docking point is unchanged.
@@ -70,6 +73,7 @@ class TargetRoute:
         # Finish a checked lateral leg under the same task and epoch. The
         # original overlap recovery still owns deliberately blocked departures.
         if (nav is None and self.point_goal and recovery and r.get("side63")
+                and getattr(scene,"door_curve85",None) is None
                 and (self.side.anchor is not None or getattr(scene,"marked_entry85",None) is None)
                 and not getattr(scene,"departure85",None) and self.local.back is None
                 and self.local.turn_start is None and self.local.passage.narrow is None
@@ -113,7 +117,7 @@ class TargetRoute:
         route = {k:nav[k] for k in ("mode","cmd","route","goal","result","aim62","expanded",
                  "turn_choice85","excluded_edges67",
                  "attempt60","side63","overlap85","leg_seq","completed_leg67","width56_m","curvature85",
-                 "advance85","passage65","clearance85","brake63") if k in nav}
+                 "advance85","advance_check85","passage65","clearance85","brake63") if k in nav}
         if self.point_goal and nav.get("result") in ("NARROW_ARC","NARROW_STRAIGHT"):
             route.update({k:nav[k] for k in ("envelope68","opening68","curvature68") if k in nav})
         r["mission78"]["plan"] = route
@@ -148,8 +152,8 @@ class TargetRoute:
             large=(self.point_goal and nav.get("aim62")=="PERSON"
                    and nav.get("width56_m",0.)>=.55 and abs(nav.get("heading_error",0.))>.80
                    and abs(w)>=.30)
-            speed = math.copysign(.30 if large else .18,w)
-            arc = yaw_path(s,speed*.55)
+            speed = math.copysign(.30 if large else self.PIVOT_RAD_S,w)
+            arc = yaw_path(s,speed*self.PIVOT_PROBE_S)
             if assess(scene,arc)=="CLEAR":
                 if self.point_goal and not scan.clearance(r,diag,[0.,0.,speed],"station",reach=0.):
                     return None
@@ -209,7 +213,7 @@ class TargetRoute:
         error = wrap(self.base_yaw+desired-pose[2])
         if elapsed<5.5 and abs(error)>.025:
             speed = math.copysign(.14,error)
-            arc = yaw_path(s,speed*.55)
+            arc = yaw_path(s,speed*self.PIVOT_PROBE_S)
             if assess(s,arc)=="CLEAR":
                 diag["phase"] = "RANGE_RESCAN"
                 return "SCAN",[0.,0.,speed],arc

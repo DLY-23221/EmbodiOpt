@@ -1,12 +1,33 @@
 """Swept rectangular body versus occupied squares in their own grid axes."""
+import ctypes
 import math
+from pathlib import Path
 
 import numpy as np
 
+from as2_agent import ROOT
 from as2_agent.navigation.grid50 import B, D, L
 from as2_agent.navigation.tune63 import NARROW_WIDTH
 
 EPS = 1.e-9
+
+
+def _load_sweep():
+    library = ROOT / "build/swept_cells.so"
+    try:
+        if library.stat().st_mtime_ns <= Path(__file__).with_name("swept_cells.cpp").stat().st_mtime_ns:
+            return None
+        kernel = ctypes.CDLL(str(library)).swept_cells
+    except (OSError, AttributeError):
+        return None
+    array = np.ctypeslib.ndpointer(dtype=np.float64, ndim=2, flags=("C_CONTIGUOUS","ALIGNED"))
+    kernel.argtypes = [array, ctypes.c_size_t, array, ctypes.c_size_t,
+                       ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int]
+    kernel.restype = ctypes.c_double
+    return kernel
+
+
+swept_cells = _load_sweep()
 
 
 def separation(u, v, yaw, length=L, half=B, cell=D):
@@ -87,9 +108,24 @@ class Footprint:
                 & (abs(x) <= L*self.ac + half*self.ass + self.radius + dx)
                 & (abs(y) <= L*self.ass + half*self.ac + self.radius + dy)).any(axis=0)
 
+    def _sweep(self, points, half, margins, *, width):
+        # Preserve NumPy's dtype and rounding on non-double inputs. Empty and
+        # tiny sets do not benefit from packing the per-pose coefficients.
+        if (swept_cells is None or len(points) < 16 or self.xy.dtype != np.float64
+                or points.dtype != np.float64 or points.shape != (len(points), 2)):
+            return None
+        poses = np.column_stack((self.xy, self.c, self.s, self.cell, *margins))
+        if poses.shape != (len(self.xy), 9):
+            return None
+        cells = np.require(points, requirements=("C", "A"))
+        return swept_cells(poses, len(poses), cells, len(cells), L, self.radius, half, width)
+
     def blocked(self, points, half=B):
         margins = self.margins(half)
         nearby = self.near(points, half, margins)
+        hit = self._sweep(nearby, half, margins, width=False)
+        if hit is not None:
+            return bool(hit)
         return any(self.contacts(nearby[i:i+128], half, margins).any()
                    for i in range(0, len(nearby), 128))
 
@@ -104,7 +140,13 @@ class Footprint:
         if not len(points):
             return 1.
         for half, lower in ((cap,B), (B,NARROW_WIDTH/2), (NARROW_WIDTH/2,0.)):
-            du, dv, dx, dy = self.margins(half)
+            margins = self.margins(half)
+            limit = self._sweep(points, half, margins, width=True)
+            if limit is not None:
+                if limit >= lower or not self.turning:
+                    break
+                continue
+            du, dv, dx, dy = margins
             limit = half
             for i in range(0, len(points), 128):
                 x = points[i:i+128,0] - self.xy[:,0,None]
